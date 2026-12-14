@@ -1,16 +1,16 @@
 # Mi cartera
 
-Aplicación web progresiva (PWA) ligera, sin dependencias de compilación y 100 % privada (datos locales) para el seguimiento personal de inversiones.
+Aplicación web progresiva (PWA) ligera, sin dependencias de compilación y 100 % privada para el seguimiento personal de inversiones.
 
 ## Funcionalidades
 
 - **Posiciones y rentabilidad real:** compras y ventas con cálculo de coste medio, P&L no realizado, P&L realizado, dividendos (bruto y retención), efectivo disponible y **TIR anualizada (XIRR)** basada en las fechas exactas de cada transferencia.
+- **Conexión automática (Precios en vivo + IBKR):** mediante tu propio Cloudflare Worker gratuito, actualiza automáticamente precios intradía (Yahoo Finance, compatible con ETFs europeos `.DE`, `.AS`, `.MI` y EE. UU.) y sincroniza compras, ventas, transferencias y dividendos desde **Interactive Brokers (Flex Web Service de solo lectura)** al abrir la app o con un botón.
 - **Transferencias:** registro de ingresos y retiradas con saldo neto y resumen anual.
 - **Gráficos SVG interactivos:** evolución histórica de lo aportado, invertido y valor de la cartera; reparto por activo, tipo o plataforma; y simulador de proyección a varios escenarios con tooltips táctiles y de ratón.
 - **Metas patrimoniales:** seguimiento de objetivo con ritmo neto de aportación y estimación de fecha.
-- **Precios en vivo (opcional):** integración con [Alpha Vantage](https://www.alphavantage.co/) (clave guardada solo en el dispositivo) y edición manual de precios sin perder el foco.
-- **Sincronización entre dispositivos:** fusión inteligente mediante archivo JSON (ideal con iCloud Drive o Google Drive), resolviendo altas, ediciones y borrados.
-- **Exportación completa:** Excel (`.xlsx`) con pestañas `OPERATIONS`, `TRANSFERS`, `DIVIDENDS` y `RESUME` con fórmulas dinámicas, además de exportación a `.csv`.
+- **Sincronización entre dispositivos:** fusión inteligente mediante archivo JSON (ideal con iCloud Drive), resolviendo altas, ediciones y borrados.
+- **Exportación completa:** Excel (`.xlsx`) con pestañas `OPERATIONS`, `TRANSFERS`, `DIVIDENDS` y `RESUME` con fórmulas dinámicas, además de `.csv`.
 - **Funciona sin conexión:** instalable en iOS, Android y escritorio mediante Service Worker.
 
 ## Estructura del proyecto
@@ -22,26 +22,57 @@ mi-cartera/
 ├── manifest.webmanifest    # Metadatos PWA
 ├── sw.js                   # Service Worker con caché offline
 ├── js/
-│   ├── app.js              # Controlador principal, formularios y eventos
+│   ├── app.js              # Controlador principal, formularios, eventos y auto-refresco
 │   ├── calc.js             # Motor financiero (coste medio, XIRR, proyecciones)
 │   ├── charts.js           # Gráficos SVG interactivos
 │   ├── export.js           # Exportación a Excel (.xlsx) y CSV
 │   ├── format.js           # Formateadores locales (EUR, %, fechas)
-│   ├── quotes.js           # Precios en vivo (Alpha Vantage) y manuales
+│   ├── ibkr.js             # Parser XML de IBKR Flex v3 y sincronización inteligente
+│   ├── quotes.js           # Precios en vivo (Cloudflare Worker / Yahoo o Alpha Vantage)
 │   ├── state.js            # Esquema de datos, normalización y almacenamiento
-│   ├── sync.js             # Fusión multi-dispositivo
+│   ├── sync.js             # Fusión multi-dispositivo por archivo JSON
 │   └── ui.js               # Vistas de cada sección
+├── worker/
+│   ├── worker.js           # Cloudflare Worker gratuito (/quotes y /ibkr-flex)
+│   └── wrangler.toml       # Plantilla de configuración de Cloudflare
 └── tests/
     ├── run.mjs             # Tests unitarios sin dependencias
     └── test.html           # Ejecutor de tests en navegador
 ```
 
-## Uso y despliegue en GitHub Pages
+## Configuración de precios automáticos + IBKR (5 minutos)
 
-No requiere `npm install` ni proceso de compilación:
+### 1. Crear el Cloudflare Worker gratuito
+1. Crea una cuenta gratuita en [Cloudflare](https://dash.cloudflare.com/) y entra en **Workers & Pages → Create Worker**.
+2. Pega el contenido de `worker/worker.js` y pulsa **Deploy**.
+3. En **Settings → Variables and Secrets** del Worker, añade:
+   - **Variable** `ALLOWED_ORIGINS`: tu URL de GitHub Pages (ejemplo: `https://tu-usuario.github.io`).
+   - **Secret** `WORKER_SECRET` *(recomendado)*: una contraseña personal inventada por ti para que solo tu app pueda llamar al Worker.
+   - **Secrets** `IBKR_FLEX_TOKEN` e `IBKR_QUERY_ID` *(recomendado)*: así tus credenciales de IBKR quedan cifradas en Cloudflare y ni siquiera se guardan en el navegador.
+
+### 2. Crear la consulta Flex (solo lectura) en IBKR
+1. Entra en **IBKR Client Portal → Rendimiento e informes → Consultas Flex**.
+2. En **Actividad - Consultas Flex**, pulsa **+ (Crear)**:
+   - Nombre: `Mi cartera`
+   - Formato: **XML** · Periodo: **Últimos 365 días** (o el rango que prefieras).
+   - Marca estas secciones:
+     - **Operaciones (Trades)** → nivel `Ejecución` (incluye símbolo, descripción, categoría, bolsa, fecha, compra/venta, cantidad, precio, comisión, divisa, `fxRateToBase`, `tradeID`).
+     - **Transacciones de efectivo (Cash Transactions)** → nivel `Detalle` (depósitos/retiradas, dividendos, retenciones, fecha, importe, divisa, `fxRateToBase`, `transactionID`).
+     - **Posiciones abiertas (Open Positions)** *(opcional)* → para precio de referencia inicial.
+   - *Consejo de privacidad:* no marques secciones con datos personales (dirección, NIF, cuentas bancarias).
+   - Guarda la consulta y apunta su **Query ID** (número).
+3. En la misma pantalla de **Consultas Flex**, ve a **Configuración del servicio web Flex**, actívalo y genera tu **Token actual** (solo lectura; puedes revocarlo cuando quieras).
+
+### 3. Conectar en `mi-cartera`
+1. Abre tu app y ve a **Más → Conexión automática (Precios e IBKR)**.
+2. Pega la **URL de tu Worker** y tu `WORKER_SECRET` (si la definiste).
+3. Pulsa **Probar conexión**. Si guardaste los secretos en Cloudflare, marcará automáticamente la casilla de secretos; si no, introduce ahí tu Flex Token y Query ID.
+4. Deja marcada **Actualizar precios e IBKR automáticamente al abrir la app**. A partir de entonces, al abrir la app o pulsar **Actualizar IBKR y precios**, se traerán tus nuevas operaciones y cotizaciones automáticamente sin duplicar nada.
+
+## Despliegue en GitHub Pages
 
 1. Activa **GitHub Pages** en *Settings → Pages* apuntando a la rama `main` (carpeta raíz `/`).
-2. Para desarrollo local con módulos ES, sirve la carpeta con cualquier servidor estático:
+2. Para probar en local:
    ```bash
    python3 -m http.server 8000
    ```
@@ -49,14 +80,12 @@ No requiere `npm install` ni proceso de compilación:
 
 ## Tests
 
-Los tests unitarios cubren compras/ventas, coste medio, P&L realizado y no realizado, retiradas, dividendos, cálculo de XIRR, normalización retrocompatible y fusión de archivos:
-
 - Con Node.js:
   ```bash
   node tests/run.mjs
   ```
-- En macOS (sin Node.js, usando JavaScriptCore):
+- En macOS (sin Node.js, con JavaScriptCore):
   ```bash
   /System/Library/Frameworks/JavaScriptCore.framework/Versions/Current/Helpers/jsc -m tests/run.mjs
   ```
-- O abriendo `tests/test.html` a través del servidor local.
+- O abriendo `tests/test.html` desde el servidor local.

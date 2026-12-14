@@ -1,7 +1,8 @@
-// Precios en vivo (Alpha Vantage) y gestión de precios manuales
+// Precios en vivo (Cloudflare Worker + Yahoo Finance, o Alpha Vantage como respaldo) y precios manuales
 
-import { DATE_RE, eurP, fmtDate, pad2, ticker } from "./format.js";
+import { DATE_RE, eurP, fmtDate, pad2, ticker, todayStr } from "./format.js";
 import { compute, recordSnapshot } from "./calc.js";
+import { getWorkerUrl, workerHeaders } from "./ibkr.js";
 
 const AV_KEY = "mi-cartera.avkey";
 
@@ -20,19 +21,39 @@ export function setApiKey(v) {
   } catch (e) {}
 }
 
+export function normalizeYahooSymbol(sym) {
+  const s = String(sym || "").trim().toUpperCase();
+  if (!s) return "";
+  // Compatibilidad automática con símbolos antiguos de Alpha Vantage para Xetra (.DEX -> .DE)
+  if (s.endsWith(".DEX")) return `${s.slice(0, -4)}.DE`;
+  return s;
+}
+
 export function symbolFor(state, asset) {
   const s = state.symbols && state.symbols[asset];
   if (s) return s;
-  return ticker(asset) === "SPYL" ? "SPYL.DEX" : "";
+  if (ticker(asset).toUpperCase() === "SPYL") {
+    return getWorkerUrl() ? "SPYL.DE" : "SPYL.DEX";
+  }
+  return "";
 }
 
 export function setManualPrice(state, asset, value) {
   state.prices[asset] = value > 0 ? value : 0;
   state.pricesU[asset] = Date.now();
-  // Al introducir un precio manual, limpiar la fecha y variación del último cierre de Alpha Vantage
   delete state.pricesDay[asset];
   if (state.priceMeta) delete state.priceMeta[asset];
   recordSnapshot(state, compute(state));
+}
+
+export function needsAutoQuoteRefresh(state, maxAgeMs = 5 * 60 * 1000) {
+  if (!getWorkerUrl()) return false;
+  const c = compute(state);
+  if (!c.assets.length) return false;
+  const list = c.assets.filter((a) => normalizeYahooSymbol(symbolFor(state, a.asset)));
+  if (!list.length) return false;
+  const now = Date.now();
+  return list.some((a) => !state.pricesU[a.asset] || (now - state.pricesU[a.asset]) > maxAgeMs);
 }
 
 export function priceNote(state, asset) {
@@ -42,7 +63,7 @@ export function priceNote(state, asset) {
   const days = Math.floor((Date.now() - u) / 86400000);
   let txt = `Actualizado el ${pad2(d.getDate())}/${pad2(d.getMonth() + 1)} a las ${pad2(d.getHours())}:${pad2(d.getMinutes())}`;
   const day = state.pricesDay && state.pricesDay[asset.asset];
-  if (day) txt += ` · cierre del ${fmtDate(day).slice(0, 5)}`;
+  if (day) txt += ` · mercado ${fmtDate(day).slice(0, 5)}`;
   else txt += " · manual";
   const warn = days >= 3 ? ` <span class="neg">Lleva ${days} días sin actualizarse.</span>` : "";
   return `<div class="note">${txt}.${warn}</div>`;
@@ -52,18 +73,77 @@ function sleep(ms) {
   return new Promise((r) => setTimeout(r, ms));
 }
 
-export async function fetchLiveQuotes(state) {
+async function fetchViaWorker(state, c, base) {
+  const pairs = c.assets
+    .map((a) => ({ asset: a.asset, sym: normalizeYahooSymbol(symbolFor(state, a.asset)) }))
+    .filter((x) => x.sym);
+
+  if (!pairs.length) {
+    return { ok: [], errs: [], msg: "Indica el símbolo de tus activos en Más → Conexión automática (ej. SPYL.DE)." };
+  }
+
+  const query = encodeURIComponent(pairs.map((p) => p.sym).join(","));
+  let data;
+  try {
+    const r = await fetch(`${base}/quotes?symbols=${query}`, { headers: workerHeaders() });
+    if (!r.ok) {
+      let detail = `HTTP ${r.status}`;
+      try {
+        const j = await r.json();
+        if (j && j.error) detail = j.error;
+      } catch (e) {}
+      return { ok: [], errs: [detail], msg: `No se pudieron actualizar precios (${detail}).` };
+    }
+    data = await r.json();
+  } catch (e) {
+    return { ok: [], errs: ["conexión"], msg: "No se pudo conectar con tu Worker (sin internet o error de CORS)." };
+  }
+
+  const ok = [];
+  const errs = [];
+  const quotes = (data && data.quotes) || {};
+  const errors = (data && data.errors) || {};
+
+  pairs.forEach((x) => {
+    const q = quotes[x.sym];
+    const p = q ? Number(q.priceEur || q.price) : NaN;
+    if (p > 0 && isFinite(p)) {
+      state.prices[x.asset] = p;
+      state.pricesU[x.asset] = Date.now();
+      const dayStr = q.marketTime ? todayStr(new Date(q.marketTime)) : todayStr();
+      state.pricesDay[x.asset] = dayStr;
+      if (q.changePct !== null && q.changePct !== undefined && isFinite(Number(q.changePct))) {
+        state.priceMeta[x.asset] = { changePct: Number(q.changePct) };
+      } else {
+        delete state.priceMeta[x.asset];
+      }
+      ok.push(`${ticker(x.asset)} ${eurP.format(p)}`);
+    } else {
+      errs.push(`${ticker(x.asset)} (${x.sym}): ${errors[x.sym] || "sin datos"}`);
+    }
+  });
+
+  if (ok.length) {
+    recordSnapshot(state, compute(state));
+  }
+  const msg = (
+    (ok.length ? `Precios actualizados: ${ok.join(", ")}. ` : "") +
+    (errs.length ? `${errs.join(". ")}.` : "")
+  ).trim();
+  return { ok, errs, msg };
+}
+
+async function fetchViaAlphaVantage(state, c) {
   const key = getApiKey();
   if (!key) {
-    return { ok: [], errs: [], msg: "Añade tu clave de Alpha Vantage en Más, sección Precios en vivo." };
+    return { ok: [], errs: [], msg: "Configura tu Cloudflare Worker (recomendado) o una clave de Alpha Vantage en Más." };
   }
-  const c = compute(state);
   const list = c.assets
     .map((a) => ({ asset: a.asset, sym: symbolFor(state, a.asset) }))
     .filter((x) => x.sym);
 
   if (!list.length) {
-    return { ok: [], errs: [], msg: "Indica el símbolo de tus activos en Más, sección Precios en vivo." };
+    return { ok: [], errs: [], msg: "Indica el símbolo de tus activos en Más." };
   }
 
   const ok = [];
@@ -89,11 +169,8 @@ export async function fetchLiveQuotes(state) {
 
       const chgRaw = q["10. change percent"];
       const chgNum = chgRaw ? parseFloat(String(chgRaw).replace("%", "")) : NaN;
-      if (isFinite(chgNum)) {
-        state.priceMeta[x.asset] = { changePct: chgNum / 100 };
-      } else {
-        delete state.priceMeta[x.asset];
-      }
+      if (isFinite(chgNum)) state.priceMeta[x.asset] = { changePct: chgNum / 100 };
+      else delete state.priceMeta[x.asset];
       ok.push(`${ticker(x.asset)} ${eurP.format(p)}`);
     } catch (e) {
       const why = e instanceof TypeError
@@ -116,4 +193,11 @@ export async function fetchLiveQuotes(state) {
     (errs.length ? `${errs.join(". ")}. Puedes escribir el precio a mano.` : "")
   ).trim();
   return { ok, errs, msg };
+}
+
+export async function fetchLiveQuotes(state) {
+  const c = compute(state);
+  const base = getWorkerUrl();
+  if (base) return fetchViaWorker(state, c, base);
+  return fetchViaAlphaVantage(state, c);
 }

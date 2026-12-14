@@ -1,11 +1,16 @@
-// Punto de entrada de Mi cartera: estado en memoria, formularios, eventos y ciclo de renderizado
+// Punto de entrada de Mi cartera: estado en memoria, formularios, eventos, auto-refresco y ciclo de renderizado
 
 import { esc, eur, fmtDate, qtyF, round, todayStr, uid } from "./format.js";
 import { blank, createDemoSeed, loadState, normalize, saveState } from "./state.js";
 import { compute, isEmptyState, recordSnapshot } from "./calc.js";
 import { clearChartRegistry, handleChartPointer } from "./charts.js";
 import { exportData, mergeState } from "./sync.js";
-import { fetchLiveQuotes, setApiKey, setManualPrice } from "./quotes.js";
+import { fetchLiveQuotes, needsAutoQuoteRefresh, setApiKey, setManualPrice } from "./quotes.js";
+import {
+  getLastIbkrSync, getWorkerUrl, isAutoSyncEnabled, isIbkrConfigured,
+  setAutoSyncEnabled, setIbkrQueryId, setIbkrToken, setIbkrUseSecrets,
+  setWorkerKey, setWorkerUrl, syncIbkrFlex, testWorkerConnection
+} from "./ibkr.js";
 import { buildXlsx, csvDiv, csvOps, csvTrf, saveFile } from "./export.js";
 import { opsListHtml, projOut, trfListHtml, viewMas, viewOps, viewProy, viewResumen, viewTrf } from "./ui.js";
 
@@ -14,6 +19,9 @@ let tab = "resumen";
 const ctx = {
   quoting: false,
   quoteMsg: "",
+  ibkrSyncing: false,
+  ibkrMsg: "",
+  workerMsg: "",
   syncMsg: "",
   wipeArmed: false,
   allocMode: "asset"
@@ -34,7 +42,7 @@ function showToast(msg, isErr = false) {
   el.classList.toggle("err-t", isErr);
   el.hidden = false;
   clearTimeout(toastTimer);
-  toastTimer = setTimeout(() => { el.hidden = true; }, 3400);
+  toastTimer = setTimeout(() => { el.hidden = true; }, 3800);
 }
 
 function persist(withSnapshot = false) {
@@ -185,7 +193,7 @@ function openSheet(kind, id = null) {
   document.getElementById("overlay").hidden = false;
   updateTotal();
 
-  const firstId = kind === "op" ? "f-asset" : kind === "div" ? "f-amount" : "f-amount";
+  const firstId = kind === "op" ? "f-asset" : "f-amount";
   const first = document.getElementById(firstId);
   if (first && !id) setTimeout(() => { try { first.focus(); } catch (e) {} }, 60);
 }
@@ -234,7 +242,6 @@ function updateTotal() {
   if (lbl) lbl.textContent = isSell ? "Neto recibido (venta − comisión)" : "Bruto (compra + comisión)";
   el.textContent = eur.format(isSell ? Math.max(0, base - fee) : base + fee);
 
-  // Mostrar aviso informativo si intenta vender más de lo que tiene en cartera
   const hint = document.getElementById("f-hint");
   if (hint) {
     if (isSell) {
@@ -435,16 +442,72 @@ function syncFromFile(file) {
   });
 }
 
-async function runQuotes() {
+async function runQuotes(silent = false) {
   if (ctx.quoting) return;
   ctx.quoting = true;
-  ctx.quoteMsg = "";
-  render();
+  if (!silent) { ctx.quoteMsg = ""; render(); }
   const res = await fetchLiveQuotes(state);
   ctx.quoting = false;
-  ctx.quoteMsg = res.msg;
-  persist(false);
+  if (!silent || res.ok.length) {
+    ctx.quoteMsg = silent ? "" : res.msg;
+    persist(false);
+    render();
+  }
+}
+
+async function runIbkrSync(silent = false) {
+  if (ctx.ibkrSyncing) return false;
+  ctx.ibkrSyncing = true;
+  if (!silent) { ctx.ibkrMsg = ""; render(); }
+  const res = await syncIbkrFlex(state);
+  ctx.ibkrSyncing = false;
+  if (!silent) {
+    ctx.ibkrMsg = res.msg;
+    persist(false);
+    render();
+    showToast(res.msg, !res.ok);
+  } else if (res.ok && res.added > 0) {
+    persist(false);
+    render();
+    showToast(res.msg);
+  }
+  return res.ok;
+}
+
+async function runFullRefresh() {
+  if (ctx.quoting || ctx.ibkrSyncing) return;
+  ctx.ibkrMsg = "";
+  ctx.quoteMsg = "";
+  if (isIbkrConfigured()) {
+    await runIbkrSync(false);
+  }
+  if (compute(state).assets.length) {
+    await runQuotes(false);
+  }
+}
+
+async function runTestWorker() {
+  ctx.workerMsg = "Probando conexión…";
   render();
+  const res = await testWorkerConnection();
+  ctx.workerMsg = res.msg;
+  render();
+  showToast(res.msg, !res.ok);
+}
+
+async function autoRefreshOnLoad() {
+  if (!getWorkerUrl() || !isAutoSyncEnabled()) return;
+  if (typeof navigator !== "undefined" && navigator.onLine === false) return;
+
+  // 1. Si IBKR está configurado y han pasado > 15 min desde la última sincronización, sincronizar en segundo plano
+  if (isIbkrConfigured() && (Date.now() - getLastIbkrSync() > 15 * 60 * 1000)) {
+    await runIbkrSync(true);
+  }
+
+  // 2. Si los precios tienen > 5 min de antigüedad, actualizarlos automáticamente
+  if (needsAutoQuoteRefresh(state, 5 * 60 * 1000)) {
+    await runQuotes(true);
+  }
 }
 
 function loadDemo() {
@@ -502,7 +565,10 @@ document.addEventListener("click", (e) => {
   else if (a === "save") save();
   else if (a === "del") del();
   else if (a === "seed") loadDemo();
-  else if (a === "quotes") runQuotes();
+  else if (a === "quotes") runQuotes(false);
+  else if (a === "sync-ibkr") runIbkrSync(false);
+  else if (a === "sync-all") runFullRefresh();
+  else if (a === "test-worker") runTestWorker();
   else if (a === "refresh-app") refreshApp();
   else if (a === "goal") openSheet("goal", state.goal && !state.goal.off ? "goal" : null);
   else if (a === "clear-filters") {
@@ -581,6 +647,37 @@ document.addEventListener("change", (e) => {
     applyFilter();
     return;
   }
+  if (id === "worker-url") {
+    setWorkerUrl(e.target.value);
+    ctx.workerMsg = "";
+    showToast("URL del Worker guardada en este dispositivo.");
+    return;
+  }
+  if (id === "worker-key") {
+    setWorkerKey(e.target.value);
+    showToast("Clave del Worker guardada en este dispositivo.");
+    return;
+  }
+  if (id === "ibkr-token") {
+    setIbkrToken(e.target.value);
+    showToast("Flex Token guardado solo en este dispositivo.");
+    return;
+  }
+  if (id === "ibkr-query") {
+    setIbkrQueryId(e.target.value);
+    showToast("Flex Query ID guardado.");
+    return;
+  }
+  if (id === "ibkr-secrets") {
+    setIbkrUseSecrets(e.target.checked);
+    render();
+    return;
+  }
+  if (id === "auto-sync") {
+    setAutoSyncEnabled(e.target.checked);
+    showToast(e.target.checked ? "Actualización automática activada." : "Actualización automática desactivada.");
+    return;
+  }
   if (id === "av-key") {
     setApiKey(e.target.value.trim());
     showToast("Clave de Alpha Vantage guardada en este dispositivo.");
@@ -600,7 +697,6 @@ document.addEventListener("change", (e) => {
   if (asset === undefined) return;
   const v = parseFloat(String(e.target.value).replace(",", "."));
 
-  // Conservar el foco si el usuario saltó con Tab o clic a otro campo de precio
   const nextActive = document.activeElement;
   const nextPriceAsset = nextActive && nextActive.dataset ? nextActive.dataset.price : null;
   const scrollY = window.scrollY;
@@ -638,6 +734,7 @@ appEl.addEventListener("pointerdown", handleChartPointer);
 appEl.addEventListener("pointerleave", handleChartPointer, true);
 
 render();
+autoRefreshOnLoad();
 
 if ("serviceWorker" in navigator) {
   window.addEventListener("load", () => {

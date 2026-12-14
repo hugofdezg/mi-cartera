@@ -2,11 +2,15 @@
 
 import {
   MONTH_MS, cls, cmpDate, esc, eur, eurP, eurS, fmtDate,
-  pctF, pctLabel, pctPlain, qtyF, sum, ticker, toTime, todayStr
+  pad2, pctF, pctLabel, pctPlain, qtyF, sum, ticker, toTime, todayStr
 } from "./format.js";
 import { isEmptyState, projSeries } from "./calc.js";
 import { allocChart, evoChart, projChart } from "./charts.js";
 import { getApiKey, priceNote, symbolFor } from "./quotes.js";
+import {
+  getIbkrQueryId, getIbkrToken, getIbkrUseSecrets, getLastIbkrSync,
+  getWorkerKey, getWorkerUrl, isAutoSyncEnabled, isIbkrConfigured
+} from "./ibkr.js";
 import { APP_VERSION } from "./state.js";
 
 function metric(k, v, sub = "", c = "", wide = false) {
@@ -27,6 +31,12 @@ function matchQ(txt, q) {
 
 function yearsOf(arr) {
   return Array.from(new Set(arr.map((r) => r.date.slice(0, 4)))).sort().reverse();
+}
+
+function fmtShortTs(ts) {
+  if (!ts) return "";
+  const d = new Date(ts);
+  return `${pad2(d.getDate())}/${pad2(d.getMonth() + 1)} ${pad2(d.getHours())}:${pad2(d.getMinutes())}`;
 }
 
 function goalPanel(state, c) {
@@ -93,16 +103,28 @@ function goalPanel(state, c) {
 }
 
 function quoteBlock(ctx) {
-  return `<button class="btn wide" data-act="quotes"${ctx.quoting ? " disabled" : ""}>${ctx.quoting ? "Actualizando…" : "Actualizar precios"}</button>` +
-    (ctx.quoteMsg ? `<div class="note" style="font-size:13px;color:var(--ink)">${esc(ctx.quoteMsg)}</div>` : "");
+  const hasIbkr = isIbkrConfigured();
+  const busy = ctx.quoting || ctx.ibkrSyncing;
+  const label = busy
+    ? "Actualizando…"
+    : hasIbkr
+      ? "Actualizar IBKR y precios"
+      : "Actualizar precios";
+  const lastIbkr = hasIbkr && getLastIbkrSync() ? `<div class="note">Última sincronización IBKR: ${fmtShortTs(getLastIbkrSync())}.</div>` : "";
+  const statusMsg = [ctx.ibkrMsg, ctx.quoteMsg].filter(Boolean).join(" ");
+  return `<button class="btn wide" data-act="${hasIbkr ? "sync-all" : "quotes"}"${busy ? " disabled" : ""}>${label}</button>` +
+    (statusMsg ? `<div class="note" style="font-size:13px;color:var(--ink)">${esc(statusMsg)}</div>` : lastIbkr);
 }
 
 export function viewResumen(state, c, ctx) {
   if (isEmptyState(state)) {
+    const hasIbkr = isIbkrConfigured();
     return `<div class="panel hero"><div class="lbl">Valor liquidativo neto</div><div class="big">${eur.format(0)}</div></div>` +
-      '<div class="empty"><b>Aún no hay datos.</b><br>Registra tu primera transferencia y tu primera operación, o carga unos datos de ejemplo para explorar la app.</div>' +
+      '<div class="empty"><b>Aún no hay datos.</b><br>Registra tu primera transferencia y operación, sincroniza directamente desde IBKR, o carga unos datos de ejemplo.</div>' +
+      (hasIbkr ? `<button class="btn wide" data-act="sync-all"${ctx.ibkrSyncing ? " disabled" : ""}>${ctx.ibkrSyncing ? "Sincronizando con IBKR…" : "Traer mi cartera desde IBKR"}</button>` : "") +
       '<div class="row"><button class="btn" data-act="new-trf">Nueva transferencia</button><button class="btn ghost" data-act="new-op">Nueva operación</button></div>' +
-      '<button class="btn ghost wide" data-act="seed">Cargar datos de ejemplo</button>';
+      '<button class="btn ghost wide" data-act="seed">Cargar datos de ejemplo</button>' +
+      (ctx.ibkrMsg ? `<div class="note" style="font-size:13px;color:var(--ink)">${esc(ctx.ibkrMsg)}</div>` : "");
   }
 
   let chips = "";
@@ -155,6 +177,7 @@ export function viewResumen(state, c, ctx) {
   let t = "";
   if (!c.assets.length) {
     t = '<div class="empty" style="padding:6px 0">No tienes posiciones abiertas ahora mismo.</div>';
+    if (isIbkrConfigured()) t += quoteBlock(ctx);
   } else {
     t = '<div class="tbl-wrap"><div class="tbl"><div class="th"><span>Activo</span><span>Cant.</span><span>Últ.</span><span>Valor</span><span>P&amp;L</span></div>';
     c.assets.forEach((a) => {
@@ -175,7 +198,7 @@ export function viewResumen(state, c, ctx) {
         `<input class="pinput" type="number" inputmode="decimal" step="any" min="0" data-price="${esc(a.asset)}" value="${a.manual ? a.cur : ""}" placeholder="${String(a.cur).replace(".", ",")}" aria-label="Precio actual de ${esc(a.asset)}"></label>` +
         (a.manual
           ? priceNote(state, a)
-          : '<div class="note">Usando el último precio de operación. Pulsa Actualizar precios o escribe el precio de mercado.</div>');
+          : '<div class="note">Usando el último precio de operación. Pulsa Actualizar o escribe el precio de mercado.</div>');
     });
     t += "</div>";
     t += quoteBlock(ctx);
@@ -447,34 +470,67 @@ export function viewProy(state, c) {
   return h + `<div id="projout">${projOut(state, c)}</div>`;
 }
 
-function liveSettings(state, c, ctx) {
-  let h = '<section class="panel"><h3 style="font-size:15px">Precios en vivo</h3>' +
-    '<p class="note" style="font-size:13px">Usa Alpha Vantage con una clave gratuita (25 consultas al día). El precio puede llegar con retraso o corresponder al último cierre. La clave se guarda solo en este dispositivo y nunca se exporta.</p>' +
-    `<label class="f">Clave de Alpha Vantage<input id="av-key" type="password" autocomplete="off" autocapitalize="off" spellcheck="false" value="${esc(getApiKey())}"></label>`;
-  if (!c.assets.length) {
-    h += '<div class="note">Cuando registres una compra podrás indicar su símbolo aquí.</div>';
+function autoConnectionSettings(state, c, ctx) {
+  const workerUrl = getWorkerUrl();
+  const useSecrets = getIbkrUseSecrets();
+  const autoSync = isAutoSyncEnabled();
+  const lastIbkr = getLastIbkrSync();
+
+  let h = '<section class="panel" style="margin-top:0"><h3 style="font-size:15px">Conexión automática (Precios e IBKR)</h3>' +
+    '<p class="note" style="font-size:13px">Conecta tu propio Cloudflare Worker gratuito para actualizar precios (Yahoo Finance) y sincronizar compras, ventas, transferencias y dividendos de IBKR (Flex solo lectura) automáticamente al abrir la app. Las credenciales se guardan solo en este dispositivo o cifradas en Cloudflare: nunca en GitHub.</p>' +
+    `<label class="f">URL de tu Cloudflare Worker<input id="worker-url" type="url" autocomplete="off" autocapitalize="off" spellcheck="false" value="${esc(workerUrl)}" placeholder="https://mi-cartera-api.tu-cuenta.workers.dev"></label>` +
+    `<label class="f">Clave personal del Worker (opcional, si definiste WORKER_SECRET)<input id="worker-key" type="password" autocomplete="off" autocapitalize="off" spellcheck="false" value="${esc(getWorkerKey())}"></label>` +
+    '<div class="row">' +
+      '<button class="btn ghost" data-act="test-worker">Probar conexión</button>' +
+      `<button class="btn" data-act="sync-ibkr"${ctx.ibkrSyncing ? " disabled" : ""}>${ctx.ibkrSyncing ? "Sincronizando…" : "Sincronizar IBKR"}</button>` +
+    '</div>' +
+    (ctx.workerMsg ? `<div class="note" style="font-size:13px;color:var(--ink)">${esc(ctx.workerMsg)}</div>` : "") +
+    (ctx.ibkrMsg ? `<div class="note" style="font-size:13px;color:var(--ink)">${esc(ctx.ibkrMsg)}</div>` : "") +
+    (lastIbkr ? `<div class="note">Última sincronización IBKR: ${fmtShortTs(lastIbkr)}.</div>` : "") +
+    `<label style="display:flex;align-items:center;gap:8px;margin-top:14px;font-size:13px;color:var(--ink);cursor:pointer"><input id="auto-sync" type="checkbox"${autoSync ? " checked" : ""} style="width:16px;height:16px"> Actualizar precios e IBKR automáticamente al abrir la app</label>` +
+    `<label style="display:flex;align-items:center;gap:8px;margin-top:10px;font-size:13px;color:var(--muted);cursor:pointer"><input id="ibkr-secrets" type="checkbox"${useSecrets ? " checked" : ""} style="width:16px;height:16px"> Mis credenciales IBKR ya están guardadas como Secrets en Cloudflare</label>`;
+
+  if (!useSecrets) {
+    h += '<div class="two" style="margin-top:4px">' +
+      `<label class="f">IBKR Flex Token (solo lectura)<input id="ibkr-token" type="password" autocomplete="off" autocapitalize="off" spellcheck="false" value="${esc(getIbkrToken())}"></label>` +
+      `<label class="f">IBKR Flex Query ID<input id="ibkr-query" inputmode="numeric" autocomplete="off" spellcheck="false" value="${esc(getIbkrQueryId())}" placeholder="Ej. 1234567"></label>` +
+      "</div>";
   }
-  c.assets.forEach((a) => {
-    h += `<label class="f">Símbolo de ${esc(ticker(a.asset))} (Xetra termina en .DEX)<input data-sym="${esc(a.asset)}" autocomplete="off" autocapitalize="characters" spellcheck="false" value="${esc(symbolFor(state, a.asset))}" placeholder="Por ejemplo, VWCE.DEX"></label>`;
-  });
+
+  // Símbolos de activos abiertos
   if (c.assets.length) {
+    h += '<div style="margin-top:14px;padding-top:10px;border-top:1px solid var(--line)"><b style="font-size:13px">Símbolos de cotización</b>' +
+      '<div class="note">Yahoo Finance: Xetra termina en <code>.DE</code>, Ámsterdam en <code>.AS</code>, Milán en <code>.MI</code>, EE. UU. sin sufijo.</div>';
+    c.assets.forEach((a) => {
+      h += `<label class="f">Símbolo de ${esc(ticker(a.asset))}<input data-sym="${esc(a.asset)}" autocomplete="off" autocapitalize="characters" spellcheck="false" value="${esc(symbolFor(state, a.asset))}" placeholder="Por ejemplo, SPYL.DE"></label>`;
+    });
     h += `<button class="btn wide" data-act="quotes"${ctx.quoting ? " disabled" : ""}>${ctx.quoting ? "Actualizando…" : "Actualizar precios ahora"}</button>` +
-      (ctx.quoteMsg ? `<div class="note" style="font-size:13px;color:var(--ink)">${esc(ctx.quoteMsg)}</div>` : "");
+      (ctx.quoteMsg ? `<div class="note" style="font-size:13px;color:var(--ink)">${esc(ctx.quoteMsg)}</div>` : "") +
+      "</div>";
+  } else {
+    h += '<div class="note" style="margin-top:10px">Cuando tengas posiciones abiertas podrás ajustar sus símbolos de cotización aquí.</div>';
   }
+
+  // Respaldo opcional Alpha Vantage (plegado)
+  h += '<details class="acc-box" style="margin-top:14px;background:var(--bg)"><summary>Respaldo sin Worker: Alpha Vantage</summary>' +
+    '<p class="note" style="font-size:12px">Solo se usa si dejas vacía la URL del Worker (25 consultas/día, Xetra termina en .DEX).</p>' +
+    `<label class="f">Clave de Alpha Vantage<input id="av-key" type="password" autocomplete="off" autocapitalize="off" spellcheck="false" value="${esc(getApiKey())}"></label>` +
+    "</details>";
+
   return h + "</section>";
 }
 
 export function viewMas(state, c, ctx) {
   let h = '<div class="sec-h" style="margin-top:6px"><h2>Más</h2></div>';
-  h += '<section class="panel" style="margin-top:0"><h3 style="font-size:15px">Sincronizar móvil y ordenador</h3>' +
-    '<p class="note" style="font-size:13px">Guarda un archivo en iCloud Drive y úsalo en todos tus dispositivos. Primero trae los cambios del archivo y después guarda el archivo actualizado. Los cambios se fusionan (incluyendo ventas, dividendos, símbolos, metas e historial).</p>' +
-    '<button class="btn wide" data-act="sync-pick">1. Traer cambios del archivo</button>' +
+  h += autoConnectionSettings(state, c, ctx);
+
+  h += '<section class="panel"><h3 style="font-size:15px">Sincronizar móvil y ordenador (archivo JSON)</h3>' +
+    '<p class="note" style="font-size:13px">Copia de seguridad y sincronización por archivo en iCloud Drive. Primero trae los cambios del archivo y después guarda el archivo actualizado: nada se pierde.</p>' +
+    '<button class="btn ghost wide" data-act="sync-pick">1. Traer cambios del archivo</button>' +
     '<input type="file" id="sync-file" accept=".json,application/json" hidden>' +
     '<button class="btn ghost wide" data-act="sync-save">2. Guardar archivo actualizado</button>' +
     (ctx.syncMsg ? `<div class="note" style="font-size:13px;color:var(--ink)">${esc(ctx.syncMsg)}</div>` : "") +
-    '<p class="note">La primera vez, salta el paso 1 y guarda el archivo en iCloud Drive. Al volver a guardarlo en el mismo sitio, reemplaza el archivo anterior.</p></section>';
-
-  h += liveSettings(state, c, ctx);
+    "</section>";
 
   h += '<section class="panel"><h3 style="font-size:15px">Exportar</h3>';
   if (window.XLSX) {
@@ -489,7 +545,7 @@ export function viewMas(state, c, ctx) {
   h += "</section>";
 
   h += '<section class="panel"><h3 style="font-size:15px">Datos</h3>' +
-    '<p class="note" style="font-size:13px">Los datos se guardan solo en este dispositivo. Si borras los datos del navegador o desinstalas la app, se pierden: conviene guardar una copia de vez en cuando.</p>' +
+    '<p class="note" style="font-size:13px">Los datos se guardan localmente en este dispositivo. Si borras los datos del navegador o desinstalas la app, se pierden: conviene guardar una copia de vez en cuando.</p>' +
     '<button class="btn ghost wide" data-act="imp-json">Restaurar desde un archivo (reemplaza todo)</button>' +
     '<input type="file" id="imp-file" accept=".json,application/json" hidden>';
   if (isEmptyState(state)) {

@@ -3,7 +3,8 @@
 import { blank, createDemoSeed, normalize } from "../js/state.js";
 import { compute, computeXirr, projSeries, recordSnapshot } from "../js/calc.js";
 import { mergeState } from "../js/sync.js";
-import { setManualPrice } from "../js/quotes.js";
+import { normalizeYahooSymbol, setManualPrice } from "../js/quotes.js";
+import { applyIbkrData, inferYahooSymbol, parseIbkrFlexXml } from "../js/ibkr.js";
 import { csvDiv, csvOps, csvTrf } from "../js/export.js";
 
 let passed = 0;
@@ -250,6 +251,85 @@ test("Desgloses byPlatform, byType y byYear", () => {
   assert(c.byYear.length === 1 && c.byYear[0].year === "2026", "resumen anual 2026");
   recordSnapshot(s, c, "2026-08-01");
   assert(s.history.some((h) => h.date === "2026-08-01"), "snapshot registrado");
+});
+
+// 14. IBKR Flex XML: parser de compras, ventas, FX, depósitos, retiradas, dividendos y retenciones
+test("parseIbkrFlexXml parsea operaciones, FX, transferencias, dividendos y retenciones", () => {
+  const xml = `<?xml version="1.0" encoding="UTF-8"?>
+  <FlexQueryResponse queryName="Mi cartera" type="AF">
+    <FlexStatements count="1">
+      <FlexStatement accountId="U123456">
+        <AccountInformation currency="EUR" />
+        <Trades>
+          <Trade assetCategory="STK" symbol="SPYL" description="SPDR S&amp;P 500 UCITS ETF" listingExchange="IBIS2" tradeDate="20260410" buySell="BUY" quantity="10" tradePrice="17.50" ibCommission="-1.25" ibCommissionCurrency="EUR" currency="EUR" fxRateToBase="1" tradeID="T1001" levelOfDetail="EXECUTION" />
+          <Trade assetCategory="STK" symbol="AAPL" description="APPLE INC" listingExchange="NASDAQ" tradeDate="20260415" buySell="BUY" quantity="2" tradePrice="200" ibCommission="-1.0" ibCommissionCurrency="USD" currency="USD" fxRateToBase="0.90" tradeID="T1002" levelOfDetail="EXECUTION" />
+          <Trade assetCategory="STK" symbol="SPYL" description="SPDR S&amp;P 500 UCITS ETF" listingExchange="IBIS2" tradeDate="20260501" buySell="SELL" quantity="-3" tradePrice="18.20" ibCommission="-1.25" ibCommissionCurrency="EUR" currency="EUR" fxRateToBase="1" tradeID="T1003" levelOfDetail="EXECUTION" />
+          <Trade assetCategory="CASH" symbol="EUR.USD" tradeDate="20260415" buySell="SELL" quantity="-400" tradePrice="1.11" ibCommission="-2" currency="USD" fxRateToBase="0.90" tradeID="FX1" levelOfDetail="EXECUTION" />
+        </Trades>
+        <CashTransactions>
+          <CashTransaction type="Deposits/Withdrawals" dateTime="20260409" amount="1000" currency="EUR" fxRateToBase="1" description="SEPA Deposit" transactionID="C1001" levelOfDetail="DETAIL" />
+          <CashTransaction type="Deposits/Withdrawals" dateTime="20260510" amount="-150" currency="EUR" fxRateToBase="1" description="SEPA Withdrawal" transactionID="C1002" levelOfDetail="DETAIL" />
+          <CashTransaction type="Dividends" dateTime="20260512" symbol="AAPL" conid="265598" amount="10" currency="USD" fxRateToBase="0.90" description="AAPL Cash Dividend" transactionID="D1001" levelOfDetail="DETAIL" />
+          <CashTransaction type="Withholding Tax" dateTime="20260512" symbol="AAPL" conid="265598" amount="-1.5" currency="USD" fxRateToBase="0.90" description="AAPL US Tax" transactionID="W1001" levelOfDetail="DETAIL" />
+        </CashTransactions>
+        <OpenPositions>
+          <OpenPosition symbol="SPYL" listingExchange="IBIS2" markPrice="18.55" fxRateToBase="1" reportDate="20260515" />
+        </OpenPositions>
+      </FlexStatement>
+    </FlexStatements>
+  </FlexQueryResponse>`;
+
+  const parsed = parseIbkrFlexXml(xml);
+  assert(parsed.ops.length === 3, "debe importar 3 operaciones e ignorar CASH FX");
+  assert(parsed.ops[0].side === "buy" && parsed.ops[0].type === "ETF", "SPYL detectado como compra ETF");
+  assertNear(parsed.ops[1].price, 180, 1e-6, "AAPL convertido a EUR con fxRateToBase");
+  assertNear(parsed.ops[1].fee, 0.9, 1e-6, "comisión USD convertida a EUR");
+  assert(parsed.ops[2].side === "sell" && parsed.ops[2].qty === 3, "venta parseada correctamente");
+  assert(parsed.transfers.length === 2, "depósito y retirada parseados");
+  assert(parsed.transfers[0].kind === "deposit" && parsed.transfers[1].kind === "withdrawal", "sentido de transferencias");
+  assert(parsed.dividends.length === 1, "1 dividendo parseado");
+  assertNear(parsed.dividends[0].amount, 9.0, 1e-6, "dividendo bruto en EUR");
+  assertNear(parsed.dividends[0].tax, 1.35, 1e-6, "retención emparejada en EUR");
+  assert(parsed.symbolHints.SPYL === "SPYL.DE", "sufijo Xetra .DE inferido");
+  assert(parsed.symbolHints.AAPL === "AAPL", "símbolo NASDAQ sin sufijo");
+});
+
+// 15. Deduplicación inteligente al sincronizar IBKR (manuales + re-sincronización)
+test("applyIbkrData no duplica operaciones manuales existentes ni re-sincronizaciones", () => {
+  const s = normalize({
+    ops: [
+      { id: "manual-1", side: "buy", platform: "IBKR", type: "ETF", date: "2026-04-10", asset: "SPYL (Mi nombre propio)", qty: 10, price: 17.5, fee: 1.25, u: 1 }
+    ],
+    transfers: [
+      { id: "manual-t1", kind: "deposit", platform: "IBKR", date: "2026-04-09", amount: 1000, u: 1 }
+    ]
+  });
+  const parsed = parseIbkrFlexXml(`<FlexQueryResponse><FlexStatements><FlexStatement>
+    <Trades>
+      <Trade assetCategory="STK" symbol="SPYL" description="SPDR S&amp;P 500 UCITS ETF" listingExchange="IBIS2" tradeDate="20260410" buySell="BUY" quantity="10" tradePrice="17.50" ibCommission="-1.25" currency="EUR" fxRateToBase="1" tradeID="T1001" levelOfDetail="EXECUTION" />
+      <Trade assetCategory="STK" symbol="SPYL" description="SPDR S&amp;P 500 UCITS ETF" listingExchange="IBIS2" tradeDate="20260501" buySell="BUY" quantity="5" tradePrice="18.00" ibCommission="-1.25" currency="EUR" fxRateToBase="1" tradeID="T1002" levelOfDetail="EXECUTION" />
+    </Trades>
+    <CashTransactions>
+      <CashTransaction type="Deposits/Withdrawals" dateTime="20260409" amount="1000" currency="EUR" fxRateToBase="1" transactionID="C1001" levelOfDetail="DETAIL" />
+    </CashTransactions>
+  </FlexStatement></FlexStatements></FlexQueryResponse>`);
+
+  const r1 = applyIbkrData(s, parsed);
+  assert(r1.opsAdd === 1 && r1.trfAdd === 0, "solo añade la compra nueva y omite los manuales");
+  assert(s.ops[1].asset === "SPYL (Mi nombre propio)", "reutiliza el nombre de activo ya usado por el usuario");
+  assert(s.symbols["SPYL (Mi nombre propio)"] === "SPYL.DE", "autocompleta símbolo Yahoo .DE");
+
+  const r2 = applyIbkrData(s, parsed);
+  assert(r2.opsAdd === 0 && r2.trfAdd === 0 && r2.divAdd === 0, "segunda sincronización es idempotente (0 duplicados)");
+});
+
+// 16. Traducción automática de símbolos (.DEX -> .DE) e inferencia de bolsas
+test("normalizeYahooSymbol e inferYahooSymbol manejan bolsas europeas y EE. UU.", () => {
+  assert(normalizeYahooSymbol("SPYL.DEX") === "SPYL.DE", ".DEX se convierte a .DE");
+  assert(normalizeYahooSymbol("vwce.de") === "VWCE.DE", "normaliza mayúsculas");
+  assert(inferYahooSymbol("CSPX", "AEB", "") === "CSPX.AS", "Ámsterdam -> .AS");
+  assert(inferYahooSymbol("VWCE", "IBIS2", "") === "VWCE.DE", "Xetra -> .DE");
+  assert(inferYahooSymbol("MSFT", "NASDAQ", "") === "MSFT", "NASDAQ sin sufijo");
 });
 
 out(`\nResultado: ${passed} pasados, ${failed} fallidos.`);

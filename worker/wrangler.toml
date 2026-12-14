@@ -1,0 +1,12 @@
+name = "mi-cartera-api"
+main = "worker.js"
+compatibility_date = "2026-01-01"
+
+[vars]
+# Sustituye por tu dominio real de GitHub Pages (separados por coma si usas pruebas locales)
+ALLOWED_ORIGINS = "https://TU-USUARIO.github.io,http://localhost:8000"
+
+# Secretos recomendados (configurar con `wrangler secret put` o desde el panel de Cloudflare):
+# - WORKER_SECRET    (opcional: contraseña personal que exige tu Worker)
+# - IBKR_FLEX_TOKEN  (opcional: guarda aquí tu Flex Token cifrado para no guardarlo en el navegador)
+# - IBKR_QUERY_ID    (opcional: guarda aquí tu Flex Query ID)
