@@ -1,0 +1,22 @@
+<!DOCTYPE html>
+<html lang="es">
+<head>
+<meta charset="utf-8">
+<title>Tests · Mi cartera</title>
+<style>
+  body { background:#12161C; color:#E6EAF0; font-family:ui-monospace,Menlo,monospace; padding:24px; line-height:1.5; }
+  pre { background:#1A1F27; border:1px solid #2C3440; border-radius:6px; padding:16px; white-space:pre-wrap; }
+  .ok { color:#22C07A; } .ko { color:#FF6B6B; }
+</style>
+</head>
+<body>
+<h1>Tests unitarios · Mi cartera</h1>
+<pre id="out">Ejecutando…</pre>
+<script type="module">
+  import { passed, failed, logs } from "./run.mjs";
+  const el = document.getElementById("out");
+  el.textContent = logs.join("\n");
+  el.className = failed ? "ko" : "ok";
+</script>
+</body>
+</html>

@@ -1,0 +1,506 @@
+// Vistas HTML de cada pestaña (Resumen, Operaciones, Transferencias, Proyección y Más)
+
+import {
+  MONTH_MS, cls, cmpDate, esc, eur, eurP, eurS, fmtDate,
+  pctF, pctLabel, pctPlain, qtyF, sum, ticker, toTime, todayStr
+} from "./format.js";
+import { isEmptyState, projSeries } from "./calc.js";
+import { allocChart, evoChart, projChart } from "./charts.js";
+import { getApiKey, priceNote, symbolFor } from "./quotes.js";
+import { APP_VERSION } from "./state.js";
+
+function metric(k, v, sub = "", c = "", wide = false) {
+  return `<div${wide ? ' style="grid-column:1/-1"' : ""}><span>${k}</span><b${c ? ` class="${c}"` : ""}>${v}</b>${sub ? `<small>${sub}</small>` : ""}</div>`;
+}
+
+function panelSec(title, inner) {
+  return `<section class="sec"><div class="sec-h"><h2>${title}</h2></div><div class="panel" style="margin-top:0">${inner}</div></section>`;
+}
+
+export function li(k, v, s = "") {
+  return `<div class="li"><span class="k">${k}</span><span class="v">${v}${s ? `<span class="s">${s}</span>` : ""}</span></div>`;
+}
+
+function matchQ(txt, q) {
+  return !q || txt.toLowerCase().includes(q.toLowerCase().trim());
+}
+
+function yearsOf(arr) {
+  return Array.from(new Set(arr.map((r) => r.date.slice(0, 4)))).sort().reverse();
+}
+
+function goalPanel(state, c) {
+  const g = state.goal && !state.goal.off ? state.goal : null;
+  if (!g) {
+    return panelSec(
+      "Meta",
+      '<p class="note" style="margin:0 0 4px;font-size:13px">Fija un objetivo de patrimonio y una fecha. La app te dirá cuánto te falta y cuánto tendrías que aportar al mes.</p><button class="btn ghost wide" data-act="goal">Fijar una meta</button>'
+    );
+  }
+  const cur = c.total;
+  const rem = Math.max(g.amount - cur, 0);
+  const pct = Math.max(0, Math.min(cur / g.amount, 1));
+  const today = todayStr();
+  const now = toTime(today);
+  const end = toTime(g.date);
+  const mLeft = (end - now) / MONTH_MS;
+
+  let h = `<div class="sec-h" style="padding:0 0 4px"><b>${esc(g.name || "Mi meta")}</b><button class="linkbtn" data-act="goal">Editar</button></div>` +
+    `<div style="font-family:var(--mono);font-size:15px">${eur.format(cur)} <span style="color:var(--muted)">de ${eur.format(g.amount)}</span></div>` +
+    `<div class="bar" role="img" aria-label="Progreso de la meta"><i style="width:${pct * 100}%;background:${rem === 0 ? "var(--pos)" : "var(--blue)"}"></i></div>` +
+    `<div class="note" style="margin-top:0">${pctPlain.format(pct)} conseguido</div>`;
+
+  let rows = "";
+  if (rem === 0) {
+    rows += li("Estado", '<span class="pos">Meta alcanzada</span>');
+  } else {
+    rows += li("Te faltan", eur.format(rem));
+    rows += li(
+      "Fecha objetivo",
+      fmtDate(g.date),
+      mLeft > 0 ? `quedan ${mLeft < 1 ? "menos de 1 mes" : `${qtyF.format(Math.round(mLeft * 10) / 10)} meses`}` : ""
+    );
+    if (mLeft > 0) {
+      rows += li("Aportación mensual necesaria", eur.format(rem / Math.max(1, Math.ceil(mLeft))));
+    } else {
+      rows += li("Estado", '<span class="neg">La fecha ya ha pasado</span>');
+    }
+
+    const deposits = (state.transfers || []).filter((t) => t.kind !== "withdrawal");
+    const first = deposits.map((t) => t.date).sort()[0];
+    const spanDays = first ? (now - toTime(first)) / (1000 * 60 * 60 * 24) : 0;
+    if (spanDays >= 60) {
+      const rate = c.transferred / Math.max(1, spanDays / 30.4375);
+      rows += li("Tu ritmo neto de aportación", `${eur.format(rate)} al mes`);
+      if (rate > 0) {
+        const months = rem / rate;
+        const when = new Date(now + months * MONTH_MS);
+        const txt = when.toLocaleDateString("es-ES", { month: "long", year: "numeric" });
+        const ok = mLeft > 0 && months <= mLeft;
+        rows += li(
+          "A este ritmo llegarías",
+          `<span class="${ok ? "pos" : "neg"}">${esc(txt)}</span>`,
+          mLeft > 0 ? (ok ? "a tiempo" : "con retraso") : ""
+        );
+      }
+    } else {
+      rows += '<div class="note">Para estimar tu ritmo de aportación hacen falta al menos 2 meses de historial.</div>';
+    }
+  }
+  h += `<div class="ledger" style="margin-top:8px">${rows}</div>` +
+    '<div class="note">El cálculo no incluye rentabilidad futura: no asume que tus inversiones suban ni bajen.</div>';
+  return panelSec("Meta", h);
+}
+
+function quoteBlock(ctx) {
+  return `<button class="btn wide" data-act="quotes"${ctx.quoting ? " disabled" : ""}>${ctx.quoting ? "Actualizando…" : "Actualizar precios"}</button>` +
+    (ctx.quoteMsg ? `<div class="note" style="font-size:13px;color:var(--ink)">${esc(ctx.quoteMsg)}</div>` : "");
+}
+
+export function viewResumen(state, c, ctx) {
+  if (isEmptyState(state)) {
+    return `<div class="panel hero"><div class="lbl">Valor liquidativo neto</div><div class="big">${eur.format(0)}</div></div>` +
+      '<div class="empty"><b>Aún no hay datos.</b><br>Registra tu primera transferencia y tu primera operación, o carga unos datos de ejemplo para explorar la app.</div>' +
+      '<div class="row"><button class="btn" data-act="new-trf">Nueva transferencia</button><button class="btn ghost" data-act="new-op">Nueva operación</button></div>' +
+      '<button class="btn ghost wide" data-act="seed">Cargar datos de ejemplo</button>';
+  }
+
+  let chips = "";
+  if (c.xirr && c.xirr.rate !== null) {
+    const recent = c.xirr.spanDays < 90 ? " *" : "";
+    chips += `<span class="chip" title="Rentabilidad anualizada ponderada por dinero (XIRR)">TIR anual <b class="${cls(c.xirr.rate)}">${pctF.format(c.xirr.rate)}${recent}</b></span>`;
+  } else if (c.deposits > 0) {
+    chips += '<span class="chip">TIR anual <b>&lt; 15 días</b></span>';
+  }
+  if (Math.abs(c.realizedPnl) > 0.005 || c.dividendsNet > 0.005) {
+    chips += `<span class="chip">No realizado <b class="${cls(c.unrealizedPnl)}">${eurS.format(c.unrealizedPnl)}</b></span>`;
+  }
+  if (Math.abs(c.realizedPnl) > 0.005) {
+    chips += `<span class="chip">Realizado <b class="${cls(c.realizedPnl)}">${eurS.format(c.realizedPnl)}</b></span>`;
+  }
+  if (c.dividendsNet > 0.005) {
+    chips += `<span class="chip">Dividendos <b class="pos">${eurS.format(c.dividendsNet)}</b></span>`;
+  }
+
+  const subTxt = (Math.abs(c.realizedPnl) > 0.005 || c.dividendsNet > 0.005)
+    ? "Beneficio total (no realizado + realizado + dividendos), comisiones incluidas"
+    : "P&L no realizado, con comisiones incluidas";
+  const xirrNote = c.xirr && c.xirr.rate !== null && c.xirr.spanDays < 90
+    ? '<div class="note">* Historial menor de 90 días: la TIR anualizada puede ser volátil.</div>'
+    : "";
+
+  let h = `<div class="cols"><div class="col"><div class="panel hero">` +
+    `<div class="lbl">Valor liquidativo neto</div>` +
+    `<div class="big">${eur.format(c.total)}</div>` +
+    `<div class="pnl ${cls(c.pnl)}"><span>${eurS.format(c.pnl)}</span><span>${pctF.format(c.pct)}</span></div>` +
+    `<div class="sub">${subTxt}</div>` +
+    (chips ? `<div class="chips">${chips}</div>` : "") +
+    xirrNote +
+    (c.hasOversold ? '<div class="warn-box">Hay alguna venta que supera las participaciones en cartera. Revisa las fechas o cantidades en Operaciones.</div>' : "") +
+    `</div>`;
+
+  const trfSub = c.withdrawals > 0 ? `ingr. ${eur.format(c.deposits)} · ret. ${eur.format(c.withdrawals)}` : "";
+  const feeSub = c.totalBoughtNet ? `${pctPlain.format(c.fee / c.totalBoughtNet)} de lo comprado` : "";
+
+  h += '<div class="mgrid">' +
+    metric("Efectivo", eur.format(c.cash), "", c.cash < 0 ? "neg" : "") +
+    metric("Invertido abierto", eur.format(c.gross), c.closedAssets.length ? `${c.assets.length} activas · ${c.closedAssets.length} cerradas` : "") +
+    metric("Transferido neto", eur.format(c.transferred), trfSub) +
+    metric("Comisiones", eur.format(c.fee), feeSub) +
+    "</div>";
+
+  h += '<div class="row"><button class="btn" data-act="new-op">Nueva operación</button><button class="btn ghost" data-act="new-trf">Nueva transferencia</button></div>';
+
+  // Posiciones abiertas
+  let t = "";
+  if (!c.assets.length) {
+    t = '<div class="empty" style="padding:6px 0">No tienes posiciones abiertas ahora mismo.</div>';
+  } else {
+    t = '<div class="tbl-wrap"><div class="tbl"><div class="th"><span>Activo</span><span>Cant.</span><span>Últ.</span><span>Valor</span><span>P&amp;L</span></div>';
+    c.assets.forEach((a) => {
+      const chg = a.changePct !== null && isFinite(a.changePct)
+        ? `<small class="p ${cls(a.changePct)}">${pctF.format(a.changePct)} hoy</small>`
+        : "";
+      t += `<div class="tr">` +
+        `<span class="tk"><b>${esc(ticker(a.asset))}</b><small>${esc(a.asset)}</small></span>` +
+        `<span>${qtyF.format(a.qty)}</span>` +
+        `<span>${eurP.format(a.cur)}${chg}</span>` +
+        `<span>${eur.format(a.value)}</span>` +
+        `<span class="${cls(a.pnl)}">${eurS.format(a.pnl)}<small class="p">${pctF.format(a.pct)}</small></span>` +
+        `</div>`;
+    });
+    t += '</div></div><div class="pedit">';
+    c.assets.forEach((a) => {
+      t += `<label>Precio actual de <b>${esc(ticker(a.asset))}</b> (€) · coste medio ${eurP.format(a.avg)}` +
+        `<input class="pinput" type="number" inputmode="decimal" step="any" min="0" data-price="${esc(a.asset)}" value="${a.manual ? a.cur : ""}" placeholder="${String(a.cur).replace(".", ",")}" aria-label="Precio actual de ${esc(a.asset)}"></label>` +
+        (a.manual
+          ? priceNote(state, a)
+          : '<div class="note">Usando el último precio de operación. Pulsa Actualizar precios o escribe el precio de mercado.</div>');
+    });
+    t += "</div>";
+    t += quoteBlock(ctx);
+  }
+  h += panelSec("Posiciones abiertas", t);
+
+  if (c.closedAssets.length) {
+    const rows = c.closedAssets.map((a) => {
+      const tot = a.realizedPnl + a.dividendsNet;
+      const sub = a.dividendsNet > 0 ? `realizado ${eurS.format(a.realizedPnl)} · div. ${eur.format(a.dividendsNet)}` : "posición cerrada";
+      return li(esc(ticker(a.asset)), `<span class="${cls(tot)}">${eurS.format(tot)}</span>`, sub);
+    }).join("");
+    h += `<details class="acc-box"><summary>Posiciones cerradas (${c.closedAssets.length})</summary><div class="ledger">${rows}</div></details>`;
+  }
+
+  h += '</div><div class="col">';
+  h += panelSec("Evolución de la cartera", evoChart(state, c));
+  h += panelSec("Reparto de la cartera", allocChart(c, ctx.allocMode));
+  h += goalPanel(state, c);
+  h += "</div></div>";
+  return h;
+}
+
+export function opsListHtml(state, fOps) {
+  const ops = state.ops || [];
+  const divs = state.dividends || [];
+  if (!ops.length && !divs.length) return '<div class="empty">Todavía no has registrado ninguna operación ni dividendo.</div>';
+
+  const items = [];
+  if (fOps.kind !== "div") {
+    ops.forEach((o) => {
+      if (fOps.kind === "buy" && o.side !== "buy") return;
+      if (fOps.kind === "sell" && o.side !== "sell") return;
+      items.push({
+        kind: o.side,
+        id: o.id,
+        date: o.date,
+        asset: o.asset,
+        platform: o.platform,
+        note: o.note,
+        amount: o.qty * o.price,
+        raw: o
+      });
+    });
+  }
+  if (fOps.kind === "" || fOps.kind === "div") {
+    divs.forEach((d) => {
+      items.push({
+        kind: "div",
+        id: d.id,
+        date: d.date,
+        asset: d.asset,
+        platform: d.platform,
+        note: d.note,
+        amount: d.amount - (d.tax || 0),
+        raw: d
+      });
+    });
+  }
+
+  const filtered = items.filter((it) =>
+    (!fOps.year || it.date.slice(0, 4) === fOps.year) &&
+    (!fOps.asset || it.asset === fOps.asset) &&
+    matchQ([it.asset, it.note, it.platform, fmtDate(it.date), it.kind].join(" "), fOps.q)
+  );
+
+  if (!filtered.length) {
+    return '<div class="empty">Ningún movimiento coincide con los filtros.<br><button class="linkbtn" data-act="clear-filters">Quitar filtros</button></div>';
+  }
+
+  filtered.sort((a, b) => {
+    if (fOps.sort === "date-asc") return cmpDate(a, b);
+    if (fOps.sort === "amt-desc") return b.amount - a.amount;
+    if (fOps.sort === "asset-asc") return a.asset.localeCompare(b.asset, "es");
+    return cmpDate(b, a);
+  });
+
+  const bought = sum(filtered.filter((x) => x.kind === "buy"), (x) => x.amount);
+  const sold = sum(filtered.filter((x) => x.kind === "sell"), (x) => x.amount);
+  const divNet = sum(filtered.filter((x) => x.kind === "div"), (x) => x.amount);
+
+  const summaryParts = [];
+  if (bought > 0) summaryParts.push(`Compras ${eur.format(bought)}`);
+  if (sold > 0) summaryParts.push(`Ventas ${eur.format(sold)}`);
+  if (divNet > 0) summaryParts.push(`Div. ${eur.format(divNet)}`);
+
+  let h = `<div class="sumline"><span>${filtered.length} ${filtered.length === 1 ? "movimiento" : "movimientos"}</span><span>${summaryParts.join(" · ")}</span></div><div class="list">`;
+  filtered.forEach((it) => {
+    if (it.kind === "div") {
+      const d = it.raw;
+      const taxTxt = d.tax > 0 ? ` · ret. ${eur.format(d.tax)}` : "";
+      h += `<button class="item" data-act="edit-div" data-id="${esc(d.id)}">` +
+        `<div class="l"><div class="t"><span class="badge div">Div</span>${esc(d.asset)}</div>` +
+        `<div class="d">${fmtDate(d.date)} · ${esc(d.platform)} · bruto ${eur.format(d.amount)}${taxTxt}</div>` +
+        (d.note ? `<div class="nt">“${esc(d.note)}”</div>` : "") + `</div>` +
+        `<div class="r"><b class="pos">+${eur.format(it.amount)}</b><span>neto</span></div></button>`;
+    } else {
+      const o = it.raw;
+      const isSell = o.side === "sell";
+      const badge = isSell ? '<span class="badge sell">Venta</span>' : '<span class="badge buy">Compra</span>';
+      const feeTxt = o.fee > 0 ? `com. ${eur.format(o.fee)}` : "sin com.";
+      h += `<button class="item" data-act="edit-op" data-id="${esc(o.id)}">` +
+        `<div class="l"><div class="t">${badge}${esc(o.asset)}</div>` +
+        `<div class="d">${fmtDate(o.date)} · ${esc(o.platform)} · ${qtyF.format(o.qty)} × ${eurP.format(o.price)}</div>` +
+        (o.note ? `<div class="nt">“${esc(o.note)}”</div>` : "") + `</div>` +
+        `<div class="r"><b>${eur.format(it.amount)}</b><span>${feeTxt}</span></div></button>`;
+    }
+  });
+  return h + '</div><div class="note">Toca cualquier movimiento para editarlo o eliminarlo.</div>';
+}
+
+export function viewOps(state, c, fOps) {
+  let h = '<div class="sec-h" style="margin-top:6px"><h2>Operaciones</h2>' +
+    '<div class="sec-actions"><button class="btn ghost small" data-act="new-div">+ Dividendo</button><button class="btn small" data-act="new-op">Añadir</button></div></div>';
+
+  if (!state.ops.length && !state.dividends.length) {
+    return h + '<div class="empty">Todavía no has registrado ninguna compra, venta ni dividendo.</div>';
+  }
+
+  const allDates = state.ops.concat(state.dividends);
+  const years = yearsOf(allDates);
+  const assets = Array.from(new Set(allDates.map((o) => o.asset))).sort((a, b) => a.localeCompare(b, "es"));
+
+  h += '<div class="fbar">' +
+    `<input id="fq" type="search" placeholder="Buscar por activo, nota, plataforma o fecha" value="${esc(fOps.q)}" aria-label="Buscar" autocomplete="off">` +
+    '<div class="two">' +
+    `<select id="fyear" aria-label="Año"><option value="">Todos los años</option>${years.map((y) => `<option value="${y}"${fOps.year === y ? " selected" : ""}>${y}</option>`).join("")}</select>` +
+    `<select id="fasset" aria-label="Activo"><option value="">Todos los activos</option>${assets.map((a) => `<option value="${esc(a)}"${fOps.asset === a ? " selected" : ""}>${esc(ticker(a))}</option>`).join("")}</select>` +
+    '</div><div class="two">' +
+    `<select id="fkind" aria-label="Tipo de movimiento">` +
+      `<option value=""${fOps.kind === "" ? " selected" : ""}>Todos los movimientos</option>` +
+      `<option value="buy"${fOps.kind === "buy" ? " selected" : ""}>Solo compras</option>` +
+      `<option value="sell"${fOps.kind === "sell" ? " selected" : ""}>Solo ventas</option>` +
+      `<option value="div"${fOps.kind === "div" ? " selected" : ""}>Solo dividendos</option>` +
+    `</select>` +
+    `<select id="fsort" aria-label="Ordenar por">` +
+      `<option value="date-desc"${fOps.sort === "date-desc" ? " selected" : ""}>Fecha (recientes)</option>` +
+      `<option value="date-asc"${fOps.sort === "date-asc" ? " selected" : ""}>Fecha (antiguas)</option>` +
+      `<option value="amt-desc"${fOps.sort === "amt-desc" ? " selected" : ""}>Mayor importe</option>` +
+      `<option value="asset-asc"${fOps.sort === "asset-asc" ? " selected" : ""}>Activo (A-Z)</option>` +
+    `</select></div></div>`;
+
+  if (c.byYear.length) {
+    const yrRows = c.byYear.map((y) => {
+      const parts = [];
+      if (y.bought > 0) parts.push(`compras ${eur.format(y.bought)}`);
+      if (y.sold > 0) parts.push(`ventas ${eur.format(y.sold)}`);
+      if (y.dividendsNet > 0) parts.push(`div. ${eur.format(y.dividendsNet)}`);
+      return li(y.year, eur.format(y.bought - y.sold), `${parts.join(" · ")} · com. ${eur.format(y.fees)}`);
+    }).join("");
+    h += `<details class="acc-box"><summary>Resumen anual</summary><div class="ledger">${yrRows}</div></details>`;
+  }
+
+  return h + `<div id="listbox">${opsListHtml(state, fOps)}</div>`;
+}
+
+export function trfListHtml(state, fTrf) {
+  if (!state.transfers.length) return '<div class="empty">Todavía no has registrado ninguna transferencia.</div>';
+  const list = state.transfers.filter((t) =>
+    (!fTrf.year || t.date.slice(0, 4) === fTrf.year) &&
+    (!fTrf.kind || t.kind === fTrf.kind) &&
+    matchQ([t.platform, t.note, fmtDate(t.date), t.kind === "withdrawal" ? "retirada" : "ingreso"].join(" "), fTrf.q)
+  ).sort(cmpDate).reverse();
+
+  if (!list.length) {
+    return '<div class="empty">Ninguna transferencia coincide con los filtros.<br><button class="linkbtn" data-act="clear-filters">Quitar filtros</button></div>';
+  }
+
+  const dep = sum(list.filter((t) => t.kind !== "withdrawal"), (t) => t.amount);
+  const wdr = sum(list.filter((t) => t.kind === "withdrawal"), (t) => t.amount);
+  const net = dep - wdr;
+
+  let h = `<div class="sumline"><span>${list.length} ${list.length === 1 ? "transferencia" : "transferencias"}</span><span>Neto ${eur.format(net)}${wdr > 0 ? ` (ret. ${eur.format(wdr)})` : ""}</span></div><div class="list">`;
+  list.forEach((t) => {
+    const isWdr = t.kind === "withdrawal";
+    const badge = isWdr ? '<span class="badge wdr">Retirada</span>' : '<span class="badge dep">Ingreso</span>';
+    h += `<button class="item" data-act="edit-trf" data-id="${esc(t.id)}">` +
+      `<div class="l"><div class="t">${badge}${fmtDate(t.date)}</div>` +
+      `<div class="d">${esc(t.platform)}</div>${t.note ? `<div class="nt">“${esc(t.note)}”</div>` : ""}</div>` +
+      `<div class="r"><b class="${isWdr ? "neg" : ""}">${isWdr ? "−" : "+"}${eur.format(t.amount)}</b></div></button>`;
+  });
+  return h + '</div><div class="note">Toca una transferencia para editarla o eliminarla.</div>';
+}
+
+export function viewTrf(state, fTrf) {
+  const h = '<div class="sec-h" style="margin-top:6px"><h2>Transferencias</h2><button class="btn small" data-act="new-trf">Añadir</button></div>';
+  if (!state.transfers.length) return h + '<div class="empty">Todavía no has registrado ninguna transferencia.</div>';
+  const years = yearsOf(state.transfers);
+  return h +
+    '<div class="fbar">' +
+    `<input id="fq" type="search" placeholder="Buscar por plataforma, nota o fecha" value="${esc(fTrf.q)}" aria-label="Buscar" autocomplete="off">` +
+    '<div class="two">' +
+    `<select id="fyear" aria-label="Año"><option value="">Todos los años</option>${years.map((y) => `<option value="${y}"${fTrf.year === y ? " selected" : ""}>${y}</option>`).join("")}</select>` +
+    `<select id="fkind" aria-label="Tipo">` +
+      `<option value=""${fTrf.kind === "" ? " selected" : ""}>Ingresos y retiradas</option>` +
+      `<option value="deposit"${fTrf.kind === "deposit" ? " selected" : ""}>Solo ingresos</option>` +
+      `<option value="withdrawal"${fTrf.kind === "withdrawal" ? " selected" : ""}>Solo retiradas</option>` +
+    `</select></div></div>` +
+    `<div id="listbox">${trfListHtml(state, fTrf)}</div>`;
+}
+
+function projField(key, label, val, step) {
+  return `<label class="f">${label}<input type="number" inputmode="decimal" step="${step}" data-proj="${key}" value="${val}" aria-label="${label}"></label>`;
+}
+
+export function projOut(state, c) {
+  const p = state.proj;
+  const months = p.years * 12;
+  const v0 = Math.max(c.total, 0);
+  if (!(v0 > 0) && !(p.contrib > 0)) return '<div class="empty">Escribe una aportación mensual para ver la proyección.</div>';
+
+  const lo = projSeries(v0, p.contrib, p.fee, p.ret - 3, months);
+  const mid = projSeries(v0, p.contrib, p.fee, p.ret, months);
+  const hi = projSeries(v0, p.contrib, p.fee, p.ret + 3, months);
+  const base = [];
+  for (let i = 0; i <= months; i++) base.push(v0 + p.contrib * i);
+
+  const end = months;
+  const paid = p.contrib * months;
+  const fees = p.contrib > 0 ? Math.min(p.fee, p.contrib) * months : 0;
+
+  let h = panelSec("Cómo podría evolucionar", projChart([
+    { n: "Solo aportado", c: "--orange", d: base, dash: true },
+    { n: `Con ${pctLabel(p.ret - 3)}`, c: "--violet", d: lo },
+    { n: `Con ${pctLabel(p.ret)}`, c: "--blue", d: mid, bold: true },
+    { n: `Con ${pctLabel(p.ret + 3)}`, c: "--teal", d: hi }
+  ], p.years));
+
+  const gain = mid[end] - base[end];
+  h += panelSec(
+    `Dentro de ${p.years} ${p.years === 1 ? "año" : "años"}`,
+    '<div class="ledger">' +
+      li("Cartera de hoy", eur.format(v0)) +
+      li("Aportaciones nuevas", eur.format(paid)) +
+      li("Comisiones pagadas", eur.format(fees)) +
+      li("Total aportado", eur.format(base[end])) +
+      li(`Con ${pctLabel(p.ret - 3)}`, eur.format(lo[end])) +
+      li(`Con ${pctLabel(p.ret)} (tu hipótesis)`, `<b>${eur.format(mid[end])}</b>`) +
+      li(`Con ${pctLabel(p.ret + 3)}`, eur.format(hi[end])) +
+      li(`Ganancia sobre lo aportado, con ${pctLabel(p.ret)}`, `<span class="${cls(gain)}">${eurS.format(gain)}</span>`) +
+      "</div>"
+  );
+
+  const g = state.goal && !state.goal.off ? state.goal : null;
+  if (g) {
+    let hit = -1;
+    for (let k = 0; k <= months; k++) {
+      if (mid[k] >= g.amount) { hit = k; break; }
+    }
+    const txt = hit < 0
+      ? `No se alcanza en ${p.years} ${p.years === 1 ? "año" : "años"} con esta hipótesis.`
+      : hit === 0
+        ? "Ya la has alcanzado."
+        : `En unos ${hit >= 12 ? `${Math.floor(hit / 12)} a. ${hit % 12} m.` : `${hit} meses`}.`;
+    h += panelSec("Tu meta", `<div class="ledger">${li(esc(g.name || "Mi meta"), eur.format(g.amount), `para el ${fmtDate(g.date)}`)}${li(`Con ${pctLabel(p.ret)}`, txt)}</div>`);
+  }
+  return h;
+}
+
+export function viewProy(state, c) {
+  const p = state.proj;
+  let h = '<div class="sec-h" style="margin-top:6px"><h2>Proyección</h2></div>';
+  h += '<section class="panel" style="margin-top:0"><div class="pgrid">' +
+    projField("contrib", "Aportación mensual (€)", p.contrib, "any") +
+    projField("ret", "Rentabilidad anual (%)", p.ret, "any") +
+    projField("years", "Años", p.years, "1") +
+    projField("fee", "Comisión por compra (€)", p.fee, "any") +
+    `</div><p class="note">Se parte de tu cartera de hoy (${eur.format(c.total)}) y se supone una compra al mes. Es una hipótesis, no una previsión: los mercados no rinden igual cada año.</p></section>`;
+  return h + `<div id="projout">${projOut(state, c)}</div>`;
+}
+
+function liveSettings(state, c, ctx) {
+  let h = '<section class="panel"><h3 style="font-size:15px">Precios en vivo</h3>' +
+    '<p class="note" style="font-size:13px">Usa Alpha Vantage con una clave gratuita (25 consultas al día). El precio puede llegar con retraso o corresponder al último cierre. La clave se guarda solo en este dispositivo y nunca se exporta.</p>' +
+    `<label class="f">Clave de Alpha Vantage<input id="av-key" type="password" autocomplete="off" autocapitalize="off" spellcheck="false" value="${esc(getApiKey())}"></label>`;
+  if (!c.assets.length) {
+    h += '<div class="note">Cuando registres una compra podrás indicar su símbolo aquí.</div>';
+  }
+  c.assets.forEach((a) => {
+    h += `<label class="f">Símbolo de ${esc(ticker(a.asset))} (Xetra termina en .DEX)<input data-sym="${esc(a.asset)}" autocomplete="off" autocapitalize="characters" spellcheck="false" value="${esc(symbolFor(state, a.asset))}" placeholder="Por ejemplo, VWCE.DEX"></label>`;
+  });
+  if (c.assets.length) {
+    h += `<button class="btn wide" data-act="quotes"${ctx.quoting ? " disabled" : ""}>${ctx.quoting ? "Actualizando…" : "Actualizar precios ahora"}</button>` +
+      (ctx.quoteMsg ? `<div class="note" style="font-size:13px;color:var(--ink)">${esc(ctx.quoteMsg)}</div>` : "");
+  }
+  return h + "</section>";
+}
+
+export function viewMas(state, c, ctx) {
+  let h = '<div class="sec-h" style="margin-top:6px"><h2>Más</h2></div>';
+  h += '<section class="panel" style="margin-top:0"><h3 style="font-size:15px">Sincronizar móvil y ordenador</h3>' +
+    '<p class="note" style="font-size:13px">Guarda un archivo en iCloud Drive y úsalo en todos tus dispositivos. Primero trae los cambios del archivo y después guarda el archivo actualizado. Los cambios se fusionan (incluyendo ventas, dividendos, símbolos, metas e historial).</p>' +
+    '<button class="btn wide" data-act="sync-pick">1. Traer cambios del archivo</button>' +
+    '<input type="file" id="sync-file" accept=".json,application/json" hidden>' +
+    '<button class="btn ghost wide" data-act="sync-save">2. Guardar archivo actualizado</button>' +
+    (ctx.syncMsg ? `<div class="note" style="font-size:13px;color:var(--ink)">${esc(ctx.syncMsg)}</div>` : "") +
+    '<p class="note">La primera vez, salta el paso 1 y guarda el archivo en iCloud Drive. Al volver a guardarlo en el mismo sitio, reemplaza el archivo anterior.</p></section>';
+
+  h += liveSettings(state, c, ctx);
+
+  h += '<section class="panel"><h3 style="font-size:15px">Exportar</h3>';
+  if (window.XLSX) {
+    h += '<button class="btn wide" data-act="exp-xlsx">Descargar Excel (.xlsx)</button>' +
+      '<div class="note">Incluye las pestañas OPERATIONS, TRANSFERS, DIVIDENDS y RESUME, con fórmulas dinámicas.</div>';
+  }
+  h += '<button class="btn ghost wide" data-act="exp-ops">Descargar operaciones (.csv)</button>' +
+    '<button class="btn ghost wide" data-act="exp-trf">Descargar transferencias (.csv)</button>';
+  if (state.dividends && state.dividends.length) {
+    h += '<button class="btn ghost wide" data-act="exp-div">Descargar dividendos (.csv)</button>';
+  }
+  h += "</section>";
+
+  h += '<section class="panel"><h3 style="font-size:15px">Datos</h3>' +
+    '<p class="note" style="font-size:13px">Los datos se guardan solo en este dispositivo. Si borras los datos del navegador o desinstalas la app, se pierden: conviene guardar una copia de vez en cuando.</p>' +
+    '<button class="btn ghost wide" data-act="imp-json">Restaurar desde un archivo (reemplaza todo)</button>' +
+    '<input type="file" id="imp-file" accept=".json,application/json" hidden>';
+  if (isEmptyState(state)) {
+    h += '<button class="btn ghost wide" data-act="seed">Cargar datos de ejemplo</button>';
+  } else {
+    h += `<button class="btn danger wide" data-act="wipe">${ctx.wipeArmed ? "Pulsa otra vez para borrar todo" : "Borrar todos los datos"}</button>`;
+  }
+  h += "</section>";
+
+  h += '<section class="panel"><h3 style="font-size:15px">Aplicación</h3>' +
+    `<p class="note" style="font-size:13px">Versión ${APP_VERSION}. Si has subido cambios a GitHub y no los ves, pulsa el botón: recarga la app sin tocar tus datos.</p>` +
+    '<button class="btn ghost wide" data-act="refresh-app">Buscar actualización</button></section>';
+  return h;
+}

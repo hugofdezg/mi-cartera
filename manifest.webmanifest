@@ -1,12 +1,11 @@
 {
   "name": "Mi cartera",
   "short_name": "Mi cartera",
-  "description": "Seguimiento de inversiones: operaciones, transferencias, rentabilidad y gráficos.",
+  "description": "Seguimiento personal de inversiones: compras, ventas, dividendos, transferencias, rentabilidad (XIRR) y gráficos.",
   "lang": "es",
   "start_url": "./",
   "scope": "./",
   "display": "standalone",
-  "orientation": "portrait",
   "background_color": "#12161C",
   "theme_color": "#12161C",
   "icons": [

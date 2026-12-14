@@ -1,7 +1,25 @@
 // Service worker: guarda la app en el dispositivo para que abra sin conexión.
-// Si cambias index.html, sube el número de versión para que se actualice.
-const CACHE = "mi-cartera-v17";
-const CORE = ["./", "./index.html", "./manifest.webmanifest", "./icon-192.png", "./icon-512.png", "./icon-512-maskable.png", "./apple-touch-icon.png"];
+// Si cambias archivos de la app, sube el número de versión para forzar la actualización.
+const CACHE = "mi-cartera-v18";
+const CORE = [
+  "./",
+  "./index.html",
+  "./styles.css",
+  "./manifest.webmanifest",
+  "./icon-192.png",
+  "./icon-512.png",
+  "./icon-512-maskable.png",
+  "./apple-touch-icon.png",
+  "./js/app.js",
+  "./js/calc.js",
+  "./js/charts.js",
+  "./js/export.js",
+  "./js/format.js",
+  "./js/quotes.js",
+  "./js/state.js",
+  "./js/sync.js",
+  "./js/ui.js"
+];
 const EXTRA = [
   "https://cdnjs.cloudflare.com/ajax/libs/xlsx/0.18.5/xlsx.full.min.js",
   "https://fonts.googleapis.com/css2?family=IBM+Plex+Sans:wght@400;500;600&family=IBM+Plex+Mono:wght@400;500;600&display=swap"
@@ -11,8 +29,11 @@ self.addEventListener("install", (e) => {
   e.waitUntil((async () => {
     const c = await caches.open(CACHE);
     await c.addAll(CORE);
+    // Usar CORS explícito para mantener compatibilidad con SRI (integrity) en recursos CDN
     await Promise.all(EXTRA.map((u) =>
-      fetch(new Request(u, { mode: "no-cors" })).then((r) => c.put(u, r)).catch(() => {})
+      fetch(new Request(u, { mode: "cors", credentials: "omit" }))
+        .then((r) => { if (r && r.ok) return c.put(u, r); })
+        .catch(() => {})
     ));
     self.skipWaiting();
   })());
@@ -33,12 +54,13 @@ self.addEventListener("fetch", (e) => {
   const own = host === self.location.hostname;
   const allowed = ["cdnjs.cloudflare.com", "fonts.googleapis.com", "fonts.gstatic.com"];
   if (!own && allowed.indexOf(host) < 0) return;
+
   if (own) {
     // Archivos de la app: primero la red (para ver siempre la versión nueva) y, sin conexión, la copia guardada.
     e.respondWith((async () => {
       const c = await caches.open(CACHE);
       try {
-        const r = await fetch(e.request.url, { cache: "no-cache" });
+        const r = await fetch(e.request, { cache: "no-cache" });
         if (r && r.ok) c.put(e.request, r.clone());
         return r;
       } catch (err) {
@@ -50,6 +72,7 @@ self.addEventListener("fetch", (e) => {
     })());
     return;
   }
+
   e.respondWith((async () => {
     const c = await caches.open(CACHE);
     const cached = await c.match(e.request, { ignoreSearch: true });
@@ -57,7 +80,10 @@ self.addEventListener("fetch", (e) => {
       if (r && (r.ok || r.type === "opaque")) c.put(e.request, r.clone());
       return r;
     }).catch(() => null);
-    if (cached) { e.waitUntil(network); return cached; }
+    if (cached) {
+      e.waitUntil(network);
+      return cached;
+    }
     const r = await network;
     if (r) return r;
     if (e.request.mode === "navigate") return (await c.match("./index.html")) || Response.error();
