@@ -1,13 +1,14 @@
 // Suite de tests unitarios sin dependencias (compatible con Node.js, JavaScriptCore `jsc -m` y navegador)
 
 import { blank, createDemoSeed, normalize } from "../js/state.js";
-import { compute, computeXirr, projSeries, recordSnapshot } from "../js/calc.js";
+import { compute, computeRemun, computeXirr, projSeries, recordSnapshot } from "../js/calc.js";
 import { mergeState } from "../js/sync.js";
 import { normalizeYahooSymbol, setManualPrice } from "../js/quotes.js";
 import { applyIbkrData, inferYahooSymbol, parseIbkrFlexXml } from "../js/ibkr.js";
 import {
-  bankConsentDaysLeft, blankBankAccount, formatEbAccountsSecret,
-  generateCsrfState, normalizeBank, totalBankBalance, upsertBankAccount, validateCallbackState
+  accountsByCategory, bankBalanceByCategory, bankConsentDaysLeft, blankBankAccount,
+  formatEbAccountsSecret, generateCsrfState, inferBankCategory, normalizeBank,
+  setBankAccountCategory, totalBankBalance, upsertBankAccount, validateCallbackState
 } from "../js/bank.js";
 import { csvDiv, csvOps, csvTrf } from "../js/export.js";
 
@@ -362,6 +363,44 @@ test("bank.js migra cuenta única v21, suma múltiples bancos y formatea EB_ACCO
   assert(b.accounts.length === 2, "mantiene ambas cuentas sin sobrescribir");
   assertNear(totalBankBalance(b), 4700.75, 1e-6, "suma total bancos");
   assert(formatEbAccountsSecret(b) === "imagin:uid-imagin-1,Trade Republic:uid-tr-2", "formato EB_ACCOUNTS correcto");
+});
+
+// 19. Cuenta remunerada: intereses diarios, devengado del mes, mes completo y compuesto 12m (IRPF 19 %)
+test("computeRemun calcula intereses diarios, devengados del mes y compuesto tras IRPF", () => {
+  // 15 de diciembre de 2026 (año no bisiesto: 365 días, diciembre: 31 días)
+  const r = computeRemun(1600, 2.0, 19, new Date(2026, 11, 15));
+  assert(r.daysInYear === 365 && r.daysInMonth === 31 && r.dayOfMonth === 15, "calendario dic 2026");
+  const expDailyGross = (1600 * 0.02) / 365;
+  assertNear(r.dailyGross, expDailyGross, 1e-9, "interés diario bruto");
+  assertNear(r.dailyNet, expDailyGross * 0.81, 1e-9, "interés diario neto (19% IRPF)");
+  assertNear(r.accruedMonthNet, expDailyGross * 0.81 * 15, 1e-9, "devengado 15 días neto");
+  assertNear(r.fullMonthNet, expDailyGross * 0.81 * 31, 1e-9, "mes completo neto");
+  assert(r.annualCompoundNet > r.annualSimpleNet, "compuesto mensual supera simple anual");
+  assert(r.months12.length === 12, "proyección 12 meses");
+
+  // Año bisiesto (2028: 366 días, febrero: 29 días)
+  const leap = computeRemun(1000, 3.66, 0, new Date(2028, 1, 10));
+  assert(leap.daysInYear === 366 && leap.daysInMonth === 29, "año bisiesto");
+  assertNear(leap.dailyGross, 0.1, 1e-9, "base 366 exacta");
+});
+
+// 20. Clasificación automática Banco vs Cuenta remunerada
+test("bank.js clasifica automáticamente imagin en Banco y Trade Republic en Remunerada", () => {
+  assert(inferBankCategory("imagin", "imagin") === "checking", "imagin -> Banco");
+  assert(inferBankCategory("Trade Republic", "Trade Republic") === "savings", "Trade Republic -> Remunerada");
+  let b = normalizeBank({
+    accounts: [
+      { uid: "u1", label: "imagin", aspspName: "imagin", balance: 156.26 },
+      { uid: "u2", label: "Trade Republic", aspspName: "Trade Republic", balance: 1600 }
+    ]
+  });
+  assert(accountsByCategory(b, "checking").length === 1, "1 cuenta en Banco");
+  assert(accountsByCategory(b, "savings").length === 1, "1 cuenta en Remunerada");
+  assertNear(bankBalanceByCategory(b, "checking"), 156.26, 1e-6, "saldo Banco");
+  assertNear(bankBalanceByCategory(b, "savings"), 1600, 1e-6, "saldo Remunerada");
+
+  b = setBankAccountCategory(b, "u1", "imagin", "savings");
+  assert(accountsByCategory(b, "savings").length === 2, "reclasificación manual funciona");
 });
 
 out(`\nResultado: ${passed} pasados, ${failed} fallidos.`);

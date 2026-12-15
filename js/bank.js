@@ -6,12 +6,20 @@ import { getWorkerKey, getWorkerUrl, workerHeaders } from "./ibkr.js";
 const K_BANK = "mi-cartera.bank";
 const K_OAUTH = "mi-cartera.bankOauth";
 
+export function inferBankCategory(label = "", aspspName = "") {
+  const txt = `${label} ${aspspName}`;
+  return /trade\s*republic|remunerad|ahorro|saving|myinvestor/i.test(txt) ? "savings" : "checking";
+}
+
 export function blankBankAccount(overrides = {}) {
+  const label = overrides.label || "Cuenta bancaria";
+  const aspspName = overrides.aspspName || "";
   return Object.assign({
     uid: "",
-    label: "Cuenta bancaria",
-    aspspName: "",
+    label,
+    aspspName,
     country: "ES",
+    category: inferBankCategory(label, aspspName),
     balance: null,
     currency: "EUR",
     updatedAt: 0,
@@ -51,11 +59,17 @@ export function normalizeBank(raw) {
   const accounts = [];
   raw.accounts.forEach((a) => {
     if (!a || typeof a !== "object") return;
+    const label = String(a.label || a.aspspName || "Cuenta bancaria").trim();
+    const aspspName = String(a.aspspName || "").trim();
+    const category = a.category === "savings" || a.category === "checking"
+      ? a.category
+      : inferBankCategory(label, aspspName);
     const acc = blankBankAccount({
       uid: String(a.uid || "").trim(),
-      label: String(a.label || a.aspspName || "Cuenta bancaria").trim(),
-      aspspName: String(a.aspspName || "").trim(),
+      label,
+      aspspName,
       country: String(a.country || "ES").toUpperCase().slice(0, 2) || "ES",
+      category,
       balance: typeof a.balance === "number" && isFinite(a.balance) ? a.balance : null,
       currency: String(a.currency || "EUR").toUpperCase(),
       updatedAt: Number(a.updatedAt) || 0,
@@ -116,6 +130,36 @@ export function totalBankBalance(b) {
   return hasAny ? sum : null;
 }
 
+export function accountsByCategory(b, category) {
+  if (!hasBankAccounts(b)) return [];
+  return b.accounts.filter((a) => (a.category || inferBankCategory(a.label, a.aspspName)) === category);
+}
+
+export function bankBalanceByCategory(b, category) {
+  const list = accountsByCategory(b, category);
+  let sum = 0;
+  let hasAny = false;
+  list.forEach((a) => {
+    if (typeof a.balance === "number" && isFinite(a.balance)) {
+      sum += a.balance;
+      hasAny = true;
+    }
+  });
+  return hasAny ? sum : null;
+}
+
+export function setBankAccountCategory(b, uid, label, category) {
+  const bank = normalizeBank(b);
+  const cat = category === "savings" ? "savings" : "checking";
+  bank.accounts.forEach((a) => {
+    if ((uid && a.uid === uid) || (!uid && a.label === label)) {
+      a.category = cat;
+    }
+  });
+  saveBank(bank);
+  return bank;
+}
+
 export function bankConsentDaysLeft(acc, now = Date.now()) {
   if (!acc || !acc.validUntil) return null;
   const end = Date.parse(acc.validUntil);
@@ -139,7 +183,10 @@ export function upsertBankAccount(b, incoming) {
     idx = bank.accounts.findIndex((x) => !x.uid && x.fromSecret);
   }
   if (idx >= 0) {
+    // Conservar la categoría elegida manualmente por el usuario si ya existía
+    const keepCat = bank.accounts[idx].category;
     bank.accounts[idx] = Object.assign({}, bank.accounts[idx], acc, {
+      category: incoming.category || keepCat || acc.category,
       balance: acc.balance !== null ? acc.balance : bank.accounts[idx].balance,
       updatedAt: acc.updatedAt || bank.accounts[idx].updatedAt
     });

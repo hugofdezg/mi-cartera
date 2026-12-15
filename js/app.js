@@ -12,12 +12,16 @@ import {
   setWorkerKey, setWorkerUrl, syncIbkrFlex, testWorkerConnection
 } from "./ibkr.js";
 import {
-  fetchAllBankBalances, fetchBankBalance, fetchSpanishBanks, handleBankCallbackIfPresent,
-  loadBank, needsAutoBankRefresh, removeBankAccount, startBankAuth,
+  bankBalanceByCategory, fetchAllBankBalances, fetchBankBalance, fetchSpanishBanks,
+  handleBankCallbackIfPresent, hasBankAccounts, loadBank, needsAutoBankRefresh,
+  removeBankAccount, setBankAccountCategory, startBankAuth,
   syncSecretBankAccounts, upsertBankAccount
 } from "./bank.js";
 import { buildXlsx, csvDiv, csvOps, csvTrf, saveFile } from "./export.js";
-import { opsListHtml, projOut, trfListHtml, viewMas, viewOps, viewProy, viewResumen, viewTrf } from "./ui.js";
+import {
+  opsListHtml, projOut, remunOutHtml, trfListHtml,
+  viewBanco, viewInversiones, viewMas, viewRemun, viewResumen
+} from "./ui.js";
 
 let state = loadState();
 let tab = "resumen";
@@ -30,6 +34,7 @@ const ctx = {
   syncMsg: "",
   wipeArmed: false,
   allocMode: "asset",
+  invTab: "cartera",
   bank: loadBank(),
   bankBusy: false,
   bankMsg: "",
@@ -85,15 +90,16 @@ function render() {
 
   const html = tab === "resumen"
     ? viewResumen(state, c, ctx)
-    : tab === "ops"
-      ? viewOps(state, c, fOps)
-      : tab === "trf"
-        ? viewTrf(state, fTrf)
-        : tab === "proy"
-          ? viewProy(state, c)
+    : tab === "inv"
+      ? viewInversiones(state, c, ctx, fOps, fTrf)
+      : tab === "banco"
+        ? viewBanco(c, ctx)
+        : tab === "remun"
+          ? viewRemun(state, c, ctx)
           : viewMas(state, c, ctx);
 
-  document.getElementById("app").innerHTML = `<div class="wrap${tab === "resumen" ? " wide" : ""}">${html}</div>`;
+  const isWide = tab === "resumen" || (tab === "inv" && ctx.invTab === "cartera");
+  document.getElementById("app").innerHTML = `<div class="wrap${isWide ? " wide" : ""}">${html}</div>`;
   document.querySelectorAll("#nav button").forEach((b) => {
     const active = b.dataset.tab === tab;
     b.classList.toggle("on", active);
@@ -400,19 +406,21 @@ function applyFilter() {
   const a = document.getElementById("fasset");
   const k = document.getElementById("fkind");
   const s = document.getElementById("fsort");
-  if (tab === "ops") {
+  const inOps = tab === "inv" && ctx.invTab === "ops";
+  const inTrf = tab === "inv" && ctx.invTab === "trf";
+  if (inOps) {
     if (q) fOps.q = q.value;
     if (y) fOps.year = y.value;
     if (a) fOps.asset = a.value;
     if (k) fOps.kind = k.value;
     if (s) fOps.sort = s.value;
-  } else if (tab === "trf") {
+  } else if (inTrf) {
     if (q) fTrf.q = q.value;
     if (y) fTrf.year = y.value;
     if (k) fTrf.kind = k.value;
   }
   const box = document.getElementById("listbox");
-  if (box) box.innerHTML = tab === "ops" ? opsListHtml(state, fOps) : trfListHtml(state, fTrf);
+  if (box) box.innerHTML = inOps ? opsListHtml(state, fOps) : trfListHtml(state, fTrf);
 }
 
 function readJsonFile(file, cb) {
@@ -497,6 +505,16 @@ async function runFullRefresh() {
   if (compute(state).assets.length) {
     await runQuotes(false);
   }
+}
+
+async function runRefreshEverything() {
+  if (ctx.quoting || ctx.ibkrSyncing || ctx.bankBusy) return;
+  ctx.ibkrMsg = "";
+  ctx.quoteMsg = "";
+  ctx.bankMsg = "";
+  if (isIbkrConfigured()) await runIbkrSync(false);
+  if (compute(state).assets.length) await runQuotes(false);
+  if (hasBankAccounts(ctx.bank)) await runBankRefresh(false);
 }
 
 async function runTestWorker() {
@@ -634,6 +652,14 @@ document.addEventListener("click", (e) => {
     return;
   }
 
+  const subBtn = e.target.closest("[data-subtab]");
+  if (subBtn) {
+    ctx.invTab = subBtn.dataset.subtab;
+    window.scrollTo(0, 0);
+    render();
+    return;
+  }
+
   const t = e.target.closest("[data-tab],[data-act]");
   if (!t) return;
   if (t.dataset.tab) {
@@ -658,7 +684,13 @@ document.addEventListener("click", (e) => {
   else if (a === "quotes") runQuotes(false);
   else if (a === "sync-ibkr") runIbkrSync(false);
   else if (a === "sync-all") runFullRefresh();
+  else if (a === "sync-everything") runRefreshEverything();
   else if (a === "test-worker") runTestWorker();
+  else if (a === "bank-cat") {
+    ctx.bank = setBankAccountCategory(ctx.bank, t.dataset.uid || "", t.dataset.label || "", t.dataset.cat);
+    render();
+    showToast(t.dataset.cat === "savings" ? "Movida a Cuenta remunerada." : "Movida a Banco.");
+  }
   else if (a === "bank-search") runBankSearch();
   else if (a === "bank-connect") runBankConnect(t.dataset.aspsp, t.dataset.country || ctx.bankCountry || "ES");
   else if (a === "bank-reauth") {
@@ -751,6 +783,21 @@ document.addEventListener("input", (e) => {
     persist(false);
     const box = document.getElementById("projout");
     if (box) box.innerHTML = projOut(state, compute(state));
+  }
+
+  const rk = e.target.dataset && e.target.dataset.remun;
+  if (rk) {
+    const raw = e.target.value;
+    if (raw === "") return;
+    let rv = parseFloat(String(raw).replace(",", "."));
+    if (!isFinite(rv)) return;
+    const lim = { rate: [0, 25], taxPct: [0, 50] }[rk];
+    rv = Math.min(lim[1], Math.max(lim[0], rv));
+    state.remun[rk] = rv;
+    state.remunU = Date.now();
+    persist(false);
+    const box = document.getElementById("remunout");
+    if (box) box.innerHTML = remunOutHtml(state, bankBalanceByCategory(ctx.bank, "savings"));
   }
 });
 

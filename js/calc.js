@@ -337,3 +337,71 @@ export function recordSnapshot(state, computed, dateStr = todayStr()) {
 export function isEmptyState(state) {
   return !(state.ops && state.ops.length) && !(state.transfers && state.transfers.length) && !(state.dividends && state.dividends.length);
 }
+
+// Cálculo de intereses devengados (diarios, acumulados del mes, mes completo y proyección 12 m) para cuenta remunerada
+export function computeRemun(balance, ratePct, taxPct = 19, now = new Date()) {
+  const P = Math.max(0, Number(balance) || 0);
+  const tin = Math.max(0, Number(ratePct) || 0) / 100;
+  const tax = Math.min(50, Math.max(0, Number(taxPct) || 0)) / 100;
+  const netMult = 1 - tax;
+
+  const year = now.getFullYear();
+  const month = now.getMonth();
+  const isLeap = (year % 4 === 0 && year % 100 !== 0) || (year % 400 === 0);
+  const daysInYear = isLeap ? 366 : 365;
+  const daysInMonth = new Date(year, month + 1, 0).getDate();
+  const dayOfMonth = Math.min(daysInMonth, Math.max(1, now.getDate()));
+  const daysLeft = Math.max(0, daysInMonth - dayOfMonth);
+
+  const dailyGross = (P * tin) / daysInYear;
+  const dailyNet = dailyGross * netMult;
+
+  const accruedMonthGross = dailyGross * dayOfMonth;
+  const accruedMonthNet = dailyNet * dayOfMonth;
+  const fullMonthGross = dailyGross * daysInMonth;
+  const fullMonthNet = dailyNet * daysInMonth;
+
+  const annualSimpleGross = P * tin;
+  const annualSimpleNet = annualSimpleGross * netMult;
+
+  // Capitalización mensual con abono el día 1 (retención IRPF en cada abono mensual)
+  const monthlyRateGross = tin / 12;
+  const monthlyRateNet = monthlyRateGross * netMult;
+  const taeGross = Math.pow(1 + monthlyRateGross, 12) - 1;
+  const taeNet = Math.pow(1 + monthlyRateNet, 12) - 1;
+
+  let cur = P;
+  const months12 = [];
+  for (let i = 1; i <= 12; i++) {
+    const d = new Date(year, month + i, 1);
+    const label = d.toLocaleDateString("es-ES", { month: "short", year: "2-digit" });
+    const intGross = cur * monthlyRateGross;
+    const intNet = intGross * netMult;
+    cur += intNet;
+    months12.push({ month: i, label, interestGross: intGross, interestNet: intNet, balance: cur });
+  }
+
+  return {
+    balance: P,
+    ratePct: tin * 100,
+    taxPct: tax * 100,
+    daysInYear,
+    daysInMonth,
+    dayOfMonth,
+    daysLeft,
+    monthProgress: dayOfMonth / daysInMonth,
+    dailyGross,
+    dailyNet,
+    accruedMonthGross,
+    accruedMonthNet,
+    fullMonthGross,
+    fullMonthNet,
+    annualSimpleGross,
+    annualSimpleNet,
+    annualCompoundNet: cur - P,
+    endBalance12m: cur,
+    taeGross,
+    taeNet,
+    months12
+  };
+}

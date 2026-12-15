@@ -3,7 +3,7 @@
 import { DATE_RE, clampNum } from "./format.js";
 
 export const LS_KEY = "mi-cartera.v1";
-export const APP_VERSION = "23";
+export const APP_VERSION = "24";
 
 export function blank() {
   return {
@@ -18,6 +18,8 @@ export function blank() {
     goal: null,
     proj: { contrib: 150, ret: 5, years: 4, fee: 1.25 },
     projU: 0,
+    remun: { rate: 2.0, taxPct: 19 },
+    remunU: 0,
     symbols: {},
     symbolsU: {},
     history: [],
@@ -152,6 +154,14 @@ export function cleanProj(p) {
   };
 }
 
+export function cleanRemun(r) {
+  const src = r && typeof r === "object" ? r : {};
+  return {
+    rate: clampNum(src.rate, 2.0, 0, 25),
+    taxPct: clampNum(src.taxPct, 19, 0, 50)
+  };
+}
+
 export function cleanGoal(g) {
   if (!g || typeof g !== "object") return null;
   if (g.off) return { off: true, u: Number(g.u) || 0 };
@@ -174,6 +184,8 @@ export function normalize(s) {
   b.goal = cleanGoal(s.goal);
   b.proj = cleanProj(s.proj);
   b.projU = Number(s.projU) || 0;
+  b.remun = cleanRemun(s.remun);
+  b.remunU = Number(s.remunU) || 0;
   b.symbols = cleanSymbols(s.symbols);
   b.symbolsU = numMap(s.symbolsU);
 

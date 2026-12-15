@@ -149,6 +149,70 @@ button { cursor: pointer; }
 }
 .pills button.on { background: var(--raise); color: var(--ink); }
 
+/* Sub-navegación de Inversiones */
+.subnav {
+  display: flex;
+  gap: 4px;
+  background: var(--surface);
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  padding: 4px;
+  margin-top: 8px;
+  overflow-x: auto;
+  -webkit-overflow-scrolling: touch;
+}
+.subnav button {
+  flex: 1;
+  white-space: nowrap;
+  background: none;
+  border: 0;
+  color: var(--muted);
+  font-size: 13px;
+  font-weight: 500;
+  padding: 8px 10px;
+  border-radius: 4px;
+}
+.subnav button.on {
+  background: var(--raise);
+  color: var(--ink);
+  box-shadow: inset 0 -2px 0 var(--brand);
+}
+
+/* Tarjetas clicables de pilares en Resumen */
+.pillars {
+  display: grid;
+  grid-template-columns: 1fr;
+  gap: 10px;
+  margin-top: 12px;
+}
+.pillar {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 12px;
+  width: 100%;
+  text-align: left;
+  background: var(--surface);
+  border: 1px solid var(--line);
+  border-left: 3px solid var(--blue);
+  border-radius: 6px;
+  padding: 13px 14px;
+}
+.pillar.p-bank { border-left-color: var(--teal); }
+.pillar.p-remun { border-left-color: var(--orange); }
+.pillar .pl-l b { display: block; font-size: 14px; font-weight: 600; color: var(--ink); }
+.pillar .pl-l small { display: block; color: var(--muted); font-size: 12px; margin-top: 2px; }
+.pillar .pl-r { text-align: right; flex: none; }
+.pillar .pl-r b { display: block; font-family: var(--mono); font-size: 16px; font-weight: 600; color: var(--ink); }
+.pillar .pl-r small { display: block; font-family: var(--mono); font-size: 11px; color: var(--muted); margin-top: 2px; }
+.pillar .pl-r small.pos { color: var(--pos); }
+.pillar .pl-r small.neg { color: var(--neg); }
+
+.mgrid.three-col { grid-template-columns: repeat(3, 1fr); }
+@media (max-width: 480px) {
+  .mgrid.three-col { grid-template-columns: 1fr 1fr; }
+}
+
 .badge {
   display: inline-block;
   font-family: var(--mono);

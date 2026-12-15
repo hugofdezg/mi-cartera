@@ -112,6 +112,13 @@ export function mergeState(state, rawInc) {
     res.upd++;
   }
 
+  // Parámetros de cuenta remunerada (TIN / IRPF)
+  if ((inc.remunU || 0) > (state.remunU || 0)) {
+    state.remun = inc.remun;
+    state.remunU = inc.remunU;
+    res.upd++;
+  }
+
   // Instantáneas históricas de valoración
   if (inc.history && inc.history.length) {
     const byDate = {};

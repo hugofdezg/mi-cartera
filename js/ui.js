@@ -1,10 +1,10 @@
-// Vistas HTML de cada pestaña (Resumen, Operaciones, Transferencias, Proyección y Más)
+// Vistas HTML de cada pestaña (Resumen global, Inversiones con sub-vistas, Banco, Cuenta remunerada y Más)
 
 import {
   MONTH_MS, cls, cmpDate, esc, eur, eurP, eurS, fmtDate,
   pad2, pctF, pctLabel, pctPlain, qtyF, sum, ticker, toTime, todayStr
 } from "./format.js";
-import { isEmptyState, projSeries } from "./calc.js";
+import { computeRemun, isEmptyState, projSeries } from "./calc.js";
 import { allocChart, evoChart, projChart } from "./charts.js";
 import { getApiKey, priceNote, symbolFor } from "./quotes.js";
 import {
@@ -12,7 +12,8 @@ import {
   getWorkerKey, getWorkerUrl, isAutoSyncEnabled, isIbkrConfigured
 } from "./ibkr.js";
 import {
-  bankConsentDaysLeft, formatEbAccountsSecret, hasBankAccounts, totalBankBalance
+  accountsByCategory, bankBalanceByCategory, bankConsentDaysLeft,
+  formatEbAccountsSecret, hasBankAccounts, inferBankCategory, totalBankBalance
 } from "./bank.js";
 import { APP_VERSION } from "./state.js";
 
@@ -42,7 +43,7 @@ function fmtShortTs(ts) {
   return `${pad2(d.getDate())}/${pad2(d.getMonth() + 1)} ${pad2(d.getHours())}:${pad2(d.getMinutes())}`;
 }
 
-function goalPanel(state, c) {
+function goalPanel(state, c, netWorth) {
   const g = state.goal && !state.goal.off ? state.goal : null;
   if (!g) {
     return panelSec(
@@ -50,7 +51,7 @@ function goalPanel(state, c) {
       '<p class="note" style="margin:0 0 4px;font-size:13px">Fija un objetivo de patrimonio y una fecha. La app te dirá cuánto te falta y cuánto tendrías que aportar al mes.</p><button class="btn ghost wide" data-act="goal">Fijar una meta</button>'
     );
   }
-  const cur = c.total;
+  const cur = netWorth !== undefined ? netWorth : c.total;
   const rem = Math.max(g.amount - cur, 0);
   const pct = Math.max(0, Math.min(cur / g.amount, 1));
   const today = todayStr();
@@ -119,63 +120,133 @@ function quoteBlock(ctx) {
     (statusMsg ? `<div class="note" style="font-size:13px;color:var(--ink)">${esc(statusMsg)}</div>` : lastIbkr);
 }
 
-function bankSummaryPanel(c, ctx) {
-  const b = ctx.bank;
-  if (!hasBankAccounts(b)) return "";
-  const totalBank = totalBankBalance(b);
-  const totalWealth = totalBank !== null ? c.total + totalBank : null;
-  const multi = b.accounts.length > 1;
+function wealthSplitChart(invVal, bankVal, remunVal) {
+  const items = [];
+  if (invVal > 0) items.push({ n: "Inversiones", v: invVal, c: "var(--blue)" });
+  if (bankVal > 0) items.push({ n: "Banco", v: bankVal, c: "var(--teal)" });
+  if (remunVal > 0) items.push({ n: "Cuenta remunerada", v: remunVal, c: "var(--orange)" });
+  const tot = sum(items, (x) => x.v);
+  if (!(tot > 0)) return '<div class="empty">Sin datos todavía.</div>';
 
-  let h = `<div class="sec-h" style="padding:0 0 6px"><b>${multi ? `Cuentas bancarias (${b.accounts.length})` : esc(b.accounts[0].label || "Cuenta bancaria")}</b>` +
-    `<button class="linkbtn" data-act="bank-refresh"${ctx.bankBusy ? " disabled" : ""}>${ctx.bankBusy ? "Actualizando…" : (multi ? "Actualizar saldos" : "Actualizar saldo")}</button></div>`;
-
-  h += '<div class="ledger">';
-  const warnings = [];
-  b.accounts.forEach((a) => {
-    const hasBal = typeof a.balance === "number" && isFinite(a.balance);
-    const days = bankConsentDaysLeft(a);
-    const subParts = [];
-    if (a.updatedAt) subParts.push(`act. ${fmtShortTs(a.updatedAt)}`);
-    if (days !== null && !a.expired) subParts.push(`PSD2 ${days} d.`);
-    if (a.expired) subParts.push("permiso caducado");
-    h += li(esc(a.label || a.aspspName || "Cuenta"), hasBal ? `<b>${eur.format(a.balance)}</b>` : "Sin consultar", subParts.join(" · "));
-    if (a.expired || (days !== null && days <= 14)) {
-      warnings.push({ a, days });
-    }
-  });
-  if (multi && totalBank !== null) {
-    h += li("Total en bancos", `<b>${eur.format(totalBank)}</b>`);
-  }
-  if (totalWealth !== null) {
-    h += li(
-      multi ? "Patrimonio total (Cartera + Bancos)" : "Patrimonio total (Cartera + Banco)",
-      `<b class="pos">${eur.format(totalWealth)}</b>`,
-      `cartera ${eur.format(c.total)} + bancos ${eur.format(totalBank)}`
-    );
-  }
+  let h = '<div class="stack" role="img" aria-label="Distribución del patrimonio total">';
+  items.forEach((x) => { h += `<i style="width:${(x.v / tot) * 100}%;background:${x.c}"></i>`; });
   h += "</div>";
-
-  warnings.forEach(({ a, days }) => {
-    h += `<div class="warn-box">${esc(a.label)}: ${a.expired ? "el permiso PSD2 ha caducado." : `caduca en ${Math.max(0, days)} días.`} ` +
-      `<button class="linkbtn" data-act="bank-reauth" data-aspsp="${esc(a.aspspName || "")}" data-country="${esc(a.country || "ES")}" style="color:var(--ink);text-decoration:underline;margin-left:4px">Renovar</button></div>`;
+  items.forEach((x) => {
+    h += `<div class="al"><span><i class="dot" style="background:${x.c}"></i>${esc(x.n)}</span><b>${pctPlain.format(x.v / tot)} · ${eur.format(x.v)}</b></div>`;
   });
-
-  if (ctx.bankMsg) {
-    h += `<div class="note" style="font-size:13px;color:var(--ink)">${esc(ctx.bankMsg)}</div>`;
-  }
-  h += '<div class="note">Los saldos bancarios se muestran aparte y no alteran la rentabilidad (P&amp;L ni TIR) de tus inversiones.</div>';
-  return panelSec(multi ? "Cuentas bancarias (PSD2)" : "Cuenta bancaria (PSD2)", h);
+  return h;
 }
 
+// ---------- 1. RESUMEN GLOBAL ----------
+
 export function viewResumen(state, c, ctx) {
-  if (isEmptyState(state)) {
+  const bankAccs = accountsByCategory(ctx.bank, "checking");
+  const remunAccs = accountsByCategory(ctx.bank, "savings");
+  const bankBal = bankBalanceByCategory(ctx.bank, "checking");
+  const remunBal = bankBalanceByCategory(ctx.bank, "savings");
+  const hasAnyBank = hasBankAccounts(ctx.bank);
+
+  if (isEmptyState(state) && !hasAnyBank) {
     const hasIbkr = isIbkrConfigured();
-    return `<div class="panel hero"><div class="lbl">Valor liquidativo neto</div><div class="big">${eur.format(0)}</div></div>` +
-      '<div class="empty"><b>Aún no hay datos.</b><br>Registra tu primera transferencia y operación, sincroniza directamente desde IBKR, o carga unos datos de ejemplo.</div>' +
+    return `<div class="panel hero"><div class="lbl">Patrimonio total</div><div class="big">${eur.format(0)}</div></div>` +
+      '<div class="empty"><b>Aún no hay datos.</b><br>Registra tu primera transferencia y operación, conecta IBKR o tus bancos en Más, o carga datos de ejemplo.</div>' +
       (hasIbkr ? `<button class="btn wide" data-act="sync-all"${ctx.ibkrSyncing ? " disabled" : ""}>${ctx.ibkrSyncing ? "Sincronizando con IBKR…" : "Traer mi cartera desde IBKR"}</button>` : "") +
       '<div class="row"><button class="btn" data-act="new-trf">Nueva transferencia</button><button class="btn ghost" data-act="new-op">Nueva operación</button></div>' +
       '<button class="btn ghost wide" data-act="seed">Cargar datos de ejemplo</button>' +
       (ctx.ibkrMsg ? `<div class="note" style="font-size:13px;color:var(--ink)">${esc(ctx.ibkrMsg)}</div>` : "");
+  }
+
+  const invTotal = c.total;
+  const totalBanks = (bankBal || 0) + (remunBal || 0);
+  const netWorth = invTotal + totalBanks;
+  const remunInfo = computeRemun(remunBal || 0, state.remun.rate, state.remun.taxPct);
+
+  let chips = "";
+  if (!isEmptyState(state)) {
+    chips += `<span class="chip">P&amp;L inversiones <b class="${cls(c.pnl)}">${eurS.format(c.pnl)} (${pctF.format(c.pct)})</b></span>`;
+    if (c.xirr && c.xirr.rate !== null) {
+      chips += `<span class="chip">TIR anual <b class="${cls(c.xirr.rate)}">${pctF.format(c.xirr.rate)}</b></span>`;
+    }
+  }
+  if ((remunBal || 0) > 0 && state.remun.rate > 0) {
+    chips += `<span class="chip">Interés remun. <b class="pos">+${eur.format(remunInfo.fullMonthNet)}/mes</b></span>`;
+  }
+
+  const busy = ctx.quoting || ctx.ibkrSyncing || ctx.bankBusy;
+
+  let h = `<div class="cols"><div class="col"><div class="panel hero">` +
+    `<div class="lbl">Patrimonio total</div>` +
+    `<div class="big">${eur.format(netWorth)}</div>` +
+    `<div class="sub">Inversiones + Banco + Cuenta remunerada</div>` +
+    (chips ? `<div class="chips">${chips}</div>` : "") +
+    `</div>`;
+
+  // Pilares clicables para navegar a cada sección
+  const invPct = netWorth > 0 ? pctPlain.format(Math.max(0, invTotal) / netWorth) : "0,0 %";
+  const bankPct = netWorth > 0 ? pctPlain.format(Math.max(0, bankBal || 0) / netWorth) : "0,0 %";
+  const remunPct = netWorth > 0 ? pctPlain.format(Math.max(0, remunBal || 0) / netWorth) : "0,0 %";
+
+  const invSub = isEmptyState(state)
+    ? "Sin operaciones registradas"
+    : `${c.assets.length} ${c.assets.length === 1 ? "posición" : "posiciones"} · efectivo ${eur.format(c.cash)}`;
+  const bankSub = bankAccs.length
+    ? bankAccs.map((a) => a.label).join(", ")
+    : "Conecta imagin / banco en Más";
+  const remunSub = remunAccs.length
+    ? `${remunAccs.map((a) => a.label).join(", ")} · ${pctLabel(state.remun.rate)} TIN`
+    : "Conecta Trade Republic en Más";
+
+  h += '<div class="pillars">' +
+    `<button class="pillar" data-tab="inv">` +
+      `<div class="pl-l"><b>Inversiones</b><small>${esc(invSub)}</small></div>` +
+      `<div class="pl-r"><b>${eur.format(invTotal)}</b><small class="${cls(c.pnl)}">${isEmptyState(state) ? invPct : `${eurS.format(c.pnl)} · ${invPct}`}</small></div>` +
+    `</button>` +
+    `<button class="pillar p-bank" data-tab="banco">` +
+      `<div class="pl-l"><b>Banco</b><small>${esc(bankSub)}</small></div>` +
+      `<div class="pl-r"><b>${bankBal !== null ? eur.format(bankBal) : "—"}</b><small>${bankBal !== null ? bankPct : "Sin conectar"}</small></div>` +
+    `</button>` +
+    `<button class="pillar p-remun" data-tab="remun">` +
+      `<div class="pl-l"><b>Cuenta remunerada</b><small>${esc(remunSub)}</small></div>` +
+      `<div class="pl-r"><b>${remunBal !== null ? eur.format(remunBal) : "—"}</b><small class="${(remunBal || 0) > 0 && remunInfo.accruedMonthNet > 0 ? "pos" : ""}">${remunBal !== null ? `+${eur.format(remunInfo.accruedMonthNet)} este mes · ${remunPct}` : "Sin conectar"}</small></div>` +
+    `</button>` +
+    "</div>";
+
+  // Botón único de refresco total si hay alguna conexión activa
+  if (isIbkrConfigured() || hasAnyBank || getWorkerUrl()) {
+    const statusMsg = [ctx.ibkrMsg, ctx.quoteMsg, ctx.bankMsg].filter(Boolean).join(" ");
+    h += `<button class="btn wide" data-act="sync-everything"${busy ? " disabled" : ""}>${busy ? "Actualizando todo…" : "Actualizar todo"}</button>` +
+      (statusMsg ? `<div class="note" style="font-size:13px;color:var(--ink)">${esc(statusMsg)}</div>` : "");
+  }
+
+  // Avisos de permisos PSD2 próximos a caducar
+  ((ctx.bank && ctx.bank.accounts) || []).forEach((a) => {
+    const days = bankConsentDaysLeft(a);
+    if (a.expired || (days !== null && days <= 14)) {
+      h += `<div class="warn-box">${esc(a.label)}: ${a.expired ? "el permiso PSD2 ha caducado." : `caduca en ${Math.max(0, days)} días.`} ` +
+        `<button class="linkbtn" data-act="bank-reauth" data-aspsp="${esc(a.aspspName || "")}" data-country="${esc(a.country || "ES")}" style="color:var(--ink);text-decoration:underline;margin-left:4px">Renovar</button></div>`;
+    }
+  });
+
+  h += '</div><div class="col">';
+  h += panelSec("Distribución del patrimonio", wealthSplitChart(invTotal, bankBal || 0, remunBal || 0));
+  if (!isEmptyState(state)) {
+    h += panelSec("Evolución de inversiones", evoChart(state, c));
+  }
+  h += goalPanel(state, c, netWorth);
+  h += "</div></div>";
+  return h;
+}
+
+// ---------- 2. INVERSIONES (Cartera / Operaciones / Transferencias / Proyección) ----------
+
+function viewInvCartera(state, c, ctx) {
+  if (isEmptyState(state)) {
+    const hasIbkr = isIbkrConfigured();
+    return `<div class="panel hero"><div class="lbl">Valor liquidativo neto</div><div class="big">${eur.format(0)}</div></div>` +
+      '<div class="empty"><b>Aún no hay operaciones.</b><br>Registra tu primera transferencia y compra, o sincroniza desde IBKR.</div>' +
+      (hasIbkr ? `<button class="btn wide" data-act="sync-all"${ctx.ibkrSyncing ? " disabled" : ""}>${ctx.ibkrSyncing ? "Sincronizando con IBKR…" : "Traer mi cartera desde IBKR"}</button>` : "") +
+      '<div class="row"><button class="btn" data-act="new-trf">Nueva transferencia</button><button class="btn ghost" data-act="new-op">Nueva operación</button></div>' +
+      '<button class="btn ghost wide" data-act="seed">Cargar datos de ejemplo</button>';
   }
 
   let chips = "";
@@ -203,7 +274,7 @@ export function viewResumen(state, c, ctx) {
     : "";
 
   let h = `<div class="cols"><div class="col"><div class="panel hero">` +
-    `<div class="lbl">Valor liquidativo neto</div>` +
+    `<div class="lbl">Valor liquidativo neto (Inversiones)</div>` +
     `<div class="big">${eur.format(c.total)}</div>` +
     `<div class="pnl ${cls(c.pnl)}"><span>${eurS.format(c.pnl)}</span><span>${pctF.format(c.pct)}</span></div>` +
     `<div class="sub">${subTxt}</div>` +
@@ -216,7 +287,7 @@ export function viewResumen(state, c, ctx) {
   const feeSub = c.totalBoughtNet ? `${pctPlain.format(c.fee / c.totalBoughtNet)} de lo comprado` : "";
 
   h += '<div class="mgrid">' +
-    metric("Efectivo", eur.format(c.cash), "", c.cash < 0 ? "neg" : "") +
+    metric("Efectivo bróker", eur.format(c.cash), "", c.cash < 0 ? "neg" : "") +
     metric("Invertido abierto", eur.format(c.gross), c.closedAssets.length ? `${c.assets.length} activas · ${c.closedAssets.length} cerradas` : "") +
     metric("Transferido neto", eur.format(c.transferred), trfSub) +
     metric("Comisiones", eur.format(c.fee), feeSub) +
@@ -224,7 +295,6 @@ export function viewResumen(state, c, ctx) {
 
   h += '<div class="row"><button class="btn" data-act="new-op">Nueva operación</button><button class="btn ghost" data-act="new-trf">Nueva transferencia</button></div>';
 
-  // Posiciones abiertas
   let t = "";
   if (!c.assets.length) {
     t = '<div class="empty" style="padding:6px 0">No tienes posiciones abiertas ahora mismo.</div>';
@@ -266,12 +336,30 @@ export function viewResumen(state, c, ctx) {
   }
 
   h += '</div><div class="col">';
-  h += bankSummaryPanel(c, ctx);
   h += panelSec("Evolución de la cartera", evoChart(state, c));
   h += panelSec("Reparto de la cartera", allocChart(c, ctx.allocMode));
-  h += goalPanel(state, c);
   h += "</div></div>";
   return h;
+}
+
+export function viewInversiones(state, c, ctx, fOps, fTrf) {
+  const sub = ctx.invTab || "cartera";
+  const subnav = '<div class="subnav" role="tablist" aria-label="Secciones de inversiones">' +
+    `<button role="tab" data-subtab="cartera" class="${sub === "cartera" ? "on" : ""}">Cartera</button>` +
+    `<button role="tab" data-subtab="ops" class="${sub === "ops" ? "on" : ""}">Operaciones</button>` +
+    `<button role="tab" data-subtab="trf" class="${sub === "trf" ? "on" : ""}">Transferencias</button>` +
+    `<button role="tab" data-subtab="proy" class="${sub === "proy" ? "on" : ""}">Proyección</button>` +
+    "</div>";
+
+  const body = sub === "ops"
+    ? viewOps(state, c, fOps)
+    : sub === "trf"
+      ? viewTrf(state, fTrf)
+      : sub === "proy"
+        ? viewProy(state, c)
+        : viewInvCartera(state, c, ctx);
+
+  return subnav + body;
 }
 
 export function opsListHtml(state, fOps) {
@@ -363,7 +451,7 @@ export function opsListHtml(state, fOps) {
 }
 
 export function viewOps(state, c, fOps) {
-  let h = '<div class="sec-h" style="margin-top:6px"><h2>Operaciones</h2>' +
+  let h = '<div class="sec-h" style="margin-top:12px"><h2>Operaciones</h2>' +
     '<div class="sec-actions"><button class="btn ghost small" data-act="new-div">+ Dividendo</button><button class="btn small" data-act="new-op">Añadir</button></div></div>';
 
   if (!state.ops.length && !state.dividends.length) {
@@ -436,7 +524,7 @@ export function trfListHtml(state, fTrf) {
 }
 
 export function viewTrf(state, fTrf) {
-  const h = '<div class="sec-h" style="margin-top:6px"><h2>Transferencias</h2><button class="btn small" data-act="new-trf">Añadir</button></div>';
+  const h = '<div class="sec-h" style="margin-top:12px"><h2>Transferencias</h2><button class="btn small" data-act="new-trf">Añadir</button></div>';
   if (!state.transfers.length) return h + '<div class="empty">Todavía no has registrado ninguna transferencia.</div>';
   const years = yearsOf(state.transfers);
   return h +
@@ -512,15 +600,176 @@ export function projOut(state, c) {
 
 export function viewProy(state, c) {
   const p = state.proj;
-  let h = '<div class="sec-h" style="margin-top:6px"><h2>Proyección</h2></div>';
+  let h = '<div class="sec-h" style="margin-top:12px"><h2>Proyección</h2></div>';
   h += '<section class="panel" style="margin-top:0"><div class="pgrid">' +
     projField("contrib", "Aportación mensual (€)", p.contrib, "any") +
     projField("ret", "Rentabilidad anual (%)", p.ret, "any") +
     projField("years", "Años", p.years, "1") +
     projField("fee", "Comisión por compra (€)", p.fee, "any") +
-    `</div><p class="note">Se parte de tu cartera de hoy (${eur.format(c.total)}) y se supone una compra al mes. Es una hipótesis, no una previsión: los mercados no rinden igual cada año.</p></section>`;
+    `</div><p class="note">Se parte de tus inversiones de hoy (${eur.format(c.total)}) y se supone una compra al mes. Es una hipótesis, no una previsión: los mercados no rinden igual cada año.</p></section>`;
   return h + `<div id="projout">${projOut(state, c)}</div>`;
 }
+
+// ---------- 3. BANCO (Cuentas corrientes) ----------
+
+export function viewBanco(c, ctx) {
+  const accs = accountsByCategory(ctx.bank, "checking");
+  const bankBal = bankBalanceByCategory(ctx.bank, "checking");
+  const totalBanks = totalBankBalance(ctx.bank) || 0;
+  const netWorth = c.total + totalBanks;
+
+  let h = '<div class="sec-h" style="margin-top:6px"><h2>Banco</h2></div>';
+  if (!accs.length) {
+    return h +
+      `<div class="panel hero" style="margin-top:0"><div class="lbl">Saldo en banco</div><div class="big">${eur.format(0)}</div></div>` +
+      '<div class="empty"><b>No hay ninguna cuenta corriente vinculada.</b><br>Conecta imagin (u otro banco) desde <b>Más → Cuentas bancarias</b> o cambia la categoría de una cuenta existente a <b>Banco</b>.</div>' +
+      '<button class="btn ghost wide" data-tab="mas">Ir a Más → Cuentas bancarias</button>';
+  }
+
+  const share = netWorth > 0 && bankBal !== null ? pctPlain.format(Math.max(0, bankBal) / netWorth) : "0,0 %";
+  h += `<div class="panel hero" style="margin-top:0">` +
+    `<div class="lbl">Saldo disponible en banco</div>` +
+    `<div class="big">${bankBal !== null ? eur.format(bankBal) : "—"}</div>` +
+    `<div class="sub">${accs.length} ${accs.length === 1 ? "cuenta conectada" : "cuentas conectadas"} · ${share} de tu patrimonio total (${eur.format(netWorth)})</div>` +
+    `</div>`;
+
+  h += `<button class="btn wide" data-act="bank-refresh"${ctx.bankBusy ? " disabled" : ""}>${ctx.bankBusy ? "Actualizando saldo…" : "Actualizar saldo ahora"}</button>`;
+  if (ctx.bankMsg) h += `<div class="note" style="font-size:13px;color:var(--ink)">${esc(ctx.bankMsg)}</div>`;
+
+  let rows = "";
+  const warns = [];
+  accs.forEach((a) => {
+    const hasBal = typeof a.balance === "number" && isFinite(a.balance);
+    const days = bankConsentDaysLeft(a);
+    const subParts = [];
+    if (a.updatedAt) subParts.push(`actualizado ${fmtShortTs(a.updatedAt)}`);
+    if (days !== null && !a.expired) subParts.push(`PSD2 válido ${days} días`);
+    if (a.expired) subParts.push("permiso PSD2 caducado");
+    const renew = `<div style="margin-top:4px"><button class="linkbtn" data-act="bank-reauth" data-aspsp="${esc(a.aspspName || "")}" data-country="${esc(a.country || "ES")}">Renovar permiso</button></div>`;
+    rows += `<div class="li"><span class="k"><b style="color:var(--ink)">${esc(a.label)}</b><span class="s">${esc(subParts.join(" · "))}</span></span>` +
+      `<span class="v">${hasBal ? eur.format(a.balance) : "Sin consultar"}${renew}</span></div>`;
+    if (a.expired || (days !== null && days <= 14)) warns.push({ a, days });
+  });
+
+  h += panelSec("Cuentas corrientes conectadas", `<div class="ledger">${rows}</div><div class="note">Conexión PSD2 de solo lectura de saldo (sin movimientos ni pagos). Puedes reclasificar cualquier cuenta en Más.</div>`);
+
+  warns.forEach(({ a, days }) => {
+    h += `<div class="warn-box">${esc(a.label)}: ${a.expired ? "el permiso PSD2 ha caducado." : `caduca en ${Math.max(0, days)} días.`} ` +
+      `<button class="linkbtn" data-act="bank-reauth" data-aspsp="${esc(a.aspspName || "")}" data-country="${esc(a.country || "ES")}" style="color:var(--ink);text-decoration:underline;margin-left:4px">Renovar ahora</button></div>`;
+  });
+
+  return h;
+}
+
+// ---------- 4. CUENTA REMUNERADA (Saldo + Intereses diarios/mensuales devengados) ----------
+
+export function remunOutHtml(state, remunBal) {
+  const r = computeRemun(remunBal || 0, state.remun.rate, state.remun.taxPct);
+  if (!(r.balance > 0)) {
+    return '<div class="empty">Cuando tu cuenta remunerada tenga saldo disponible verás aquí los intereses diarios y mensuales devengados.</div>';
+  }
+
+  const monthName = new Date().toLocaleDateString("es-ES", { month: "long" });
+  const taxNote = r.taxPct > 0 ? `neto (tras ${pctLabel(r.taxPct)} IRPF)` : "sin retención";
+
+  let h = '<div class="mgrid">' +
+    metric("Interés diario (neto)", `+${eurP.format(r.dailyNet)}`, `bruto +${eurP.format(r.dailyGross)}/día`, "pos") +
+    metric(`Devengado en ${monthName}`, `+${eur.format(r.accruedMonthNet)}`, `día ${r.dayOfMonth}/${r.daysInMonth} · bruto +${eur.format(r.accruedMonthGross)}`, "pos") +
+    metric("Estimado mes completo", `+${eur.format(r.fullMonthNet)}`, `bruto +${eur.format(r.fullMonthGross)}`, "pos") +
+    metric("Estimado 12 meses", `+${eur.format(r.annualCompoundNet)}`, `TAE neta ${pctF.format(r.taeNet)}`, "pos") +
+    "</div>";
+
+  // Barra de progreso del mes hasta el abono del día 1
+  h += panelSec(
+    `Devengo de ${monthName} (abono día 1)`,
+    `<div style="display:flex;justify-content:space-between;font-family:var(--mono);font-size:14px">` +
+      `<span class="pos">+${eur.format(r.accruedMonthNet)} devengado</span>` +
+      `<span style="color:var(--muted)">de +${eur.format(r.fullMonthNet)}</span>` +
+    `</div>` +
+    `<div class="bar" role="img" aria-label="Progreso del mes"><i style="width:${r.monthProgress * 100}%;background:var(--orange)"></i></div>` +
+    `<div class="note" style="margin-top:0">Día ${r.dayOfMonth} de ${r.daysInMonth} (${pctPlain.format(r.monthProgress)} del mes · ${r.daysLeft === 0 ? "último día del mes" : `faltan ${r.daysLeft} ${r.daysLeft === 1 ? "día" : "días"}`}).</div>`
+  );
+
+  // Detalle bruto vs neto
+  h += panelSec(
+    "Detalle de intereses",
+    '<div class="ledger">' +
+      li("Interés diario", `<span class="pos">+${eurP.format(r.dailyNet)}</span>`, `bruto +${eurP.format(r.dailyGross)} · base ${r.daysInYear} días`) +
+      li(`Devengado hasta hoy (${r.dayOfMonth} d.)`, `<span class="pos">+${eur.format(r.accruedMonthNet)}</span>`, `bruto +${eur.format(r.accruedMonthGross)}`) +
+      li(`Mes completo (${r.daysInMonth} d.)`, `<span class="pos">+${eur.format(r.fullMonthNet)}</span>`, `bruto +${eur.format(r.fullMonthGross)}`) +
+      li("Anual simple", `<span class="pos">+${eur.format(r.annualSimpleNet)}</span>`, `bruto +${eur.format(r.annualSimpleGross)}`) +
+      li("Anual compuesto (abono mensual)", `<b class="pos">+${eur.format(r.annualCompoundNet)}</b>`, `TAE bruta ${pctF.format(r.taeGross)} · ${taxNote}`) +
+      li("Saldo estimado en 12 meses", `<b>${eur.format(r.endBalance12m)}</b>`, "sin aportaciones nuevas") +
+    '</div><div class="note">Cálculo estimado sobre el saldo actual (devengo diario y abono mensual día 1). Si ingresas o retiras dinero durante el mes, el banco calcula cada día sobre el saldo de ese día.</div>'
+  );
+
+  // Tabla mes a mes a 12 meses (plegable)
+  const mRows = r.months12.map((m) =>
+    li(esc(m.label), `<b>${eur.format(m.balance)}</b>`, `+${eur.format(m.interestNet)} neto (bruto +${eur.format(m.interestGross)})`)
+  ).join("");
+  h += `<details class="acc-box"><summary>Proyección mes a mes (12 meses)</summary><div class="ledger">${mRows}</div></details>`;
+
+  return h;
+}
+
+export function viewRemun(state, c, ctx) {
+  const accs = accountsByCategory(ctx.bank, "savings");
+  const remunBal = bankBalanceByCategory(ctx.bank, "savings");
+  const totalBanks = totalBankBalance(ctx.bank) || 0;
+  const netWorth = c.total + totalBanks;
+
+  let h = '<div class="sec-h" style="margin-top:6px"><h2>Cuenta remunerada</h2></div>';
+  if (!accs.length) {
+    return h +
+      `<div class="panel hero" style="margin-top:0"><div class="lbl">Saldo remunerado</div><div class="big">${eur.format(0)}</div></div>` +
+      '<div class="empty"><b>No hay ninguna cuenta remunerada vinculada.</b><br>Conecta Trade Republic (u otra cuenta remunerada) en <b>Más → Cuentas bancarias</b> o márcala como <b>Remunerada</b>.</div>' +
+      '<button class="btn ghost wide" data-tab="mas">Ir a Más → Cuentas bancarias</button>';
+  }
+
+  const share = netWorth > 0 && remunBal !== null ? pctPlain.format(Math.max(0, remunBal) / netWorth) : "0,0 %";
+  const r = computeRemun(remunBal || 0, state.remun.rate, state.remun.taxPct);
+
+  h += `<div class="panel hero" style="margin-top:0">` +
+    `<div class="lbl">Saldo en cuenta remunerada</div>` +
+    `<div class="big">${remunBal !== null ? eur.format(remunBal) : "—"}</div>` +
+    `<div class="sub">${accs.map((a) => esc(a.label)).join(", ")} · ${share} de tu patrimonio total (${eur.format(netWorth)})</div>` +
+    `<div class="chips">` +
+      `<span class="chip">TIN <b>${pctLabel(state.remun.rate)}</b></span>` +
+      `<span class="chip">TAE bruta <b>${pctF.format(r.taeGross)}</b></span>` +
+      `<span class="chip">IRPF <b>${pctLabel(state.remun.taxPct)}</b></span>` +
+    `</div>` +
+    `</div>`;
+
+  h += `<button class="btn wide" data-act="bank-refresh"${ctx.bankBusy ? " disabled" : ""}>${ctx.bankBusy ? "Actualizando saldo…" : "Actualizar saldo ahora"}</button>`;
+  if (ctx.bankMsg) h += `<div class="note" style="font-size:13px;color:var(--ink)">${esc(ctx.bankMsg)}</div>`;
+
+  // Parámetros editables de TIN e IRPF
+  h += '<section class="panel"><div class="pgrid">' +
+    `<label class="f">Tipo anual TIN (%)<input type="number" inputmode="decimal" step="any" min="0" max="25" data-remun="rate" value="${state.remun.rate}" aria-label="Tipo anual TIN"></label>` +
+    `<label class="f">Retención IRPF (%)<input type="number" inputmode="decimal" step="any" min="0" max="50" data-remun="taxPct" value="${state.remun.taxPct}" aria-label="Retención IRPF"></label>` +
+    "</div></section>";
+
+  h += `<div id="remunout">${remunOutHtml(state, remunBal)}</div>`;
+
+  // Detalle de cuentas PSD2 remuneradas
+  let rows = "";
+  accs.forEach((a) => {
+    const hasBal = typeof a.balance === "number" && isFinite(a.balance);
+    const days = bankConsentDaysLeft(a);
+    const subParts = [];
+    if (a.updatedAt) subParts.push(`actualizado ${fmtShortTs(a.updatedAt)}`);
+    if (days !== null && !a.expired) subParts.push(`PSD2 válido ${days} días`);
+    if (a.expired) subParts.push("permiso PSD2 caducado");
+    const renew = `<div style="margin-top:4px"><button class="linkbtn" data-act="bank-reauth" data-aspsp="${esc(a.aspspName || "")}" data-country="${esc(a.country || "ES")}">Renovar permiso</button></div>`;
+    rows += `<div class="li"><span class="k"><b style="color:var(--ink)">${esc(a.label)}</b><span class="s">${esc(subParts.join(" · "))}</span></span>` +
+      `<span class="v">${hasBal ? eur.format(a.balance) : "Sin consultar"}${renew}</span></div>`;
+  });
+  h += panelSec("Cuentas remuneradas conectadas", `<div class="ledger">${rows}</div>`);
+
+  return h;
+}
+
+// ---------- 5. MÁS (Ajustes, Conexiones, Exportación) ----------
 
 function autoConnectionSettings(state, c, ctx) {
   const workerUrl = getWorkerUrl();
@@ -539,7 +788,7 @@ function autoConnectionSettings(state, c, ctx) {
     (ctx.workerMsg ? `<div class="note" style="font-size:13px;color:var(--ink)">${esc(ctx.workerMsg)}</div>` : "") +
     (ctx.ibkrMsg ? `<div class="note" style="font-size:13px;color:var(--ink)">${esc(ctx.ibkrMsg)}</div>` : "") +
     (lastIbkr ? `<div class="note">Última sincronización IBKR: ${fmtShortTs(lastIbkr)}.</div>` : "") +
-    `<label style="display:flex;align-items:center;gap:8px;margin-top:14px;font-size:13px;color:var(--ink);cursor:pointer"><input id="auto-sync" type="checkbox"${autoSync ? " checked" : ""} style="width:16px;height:16px"> Actualizar precios e IBKR automáticamente al abrir la app</label>` +
+    `<label style="display:flex;align-items:center;gap:8px;margin-top:14px;font-size:13px;color:var(--ink);cursor:pointer"><input id="auto-sync" type="checkbox"${autoSync ? " checked" : ""} style="width:16px;height:16px"> Actualizar precios, IBKR y bancos automáticamente al abrir la app</label>` +
     `<label style="display:flex;align-items:center;gap:8px;margin-top:10px;font-size:13px;color:var(--muted);cursor:pointer"><input id="ibkr-secrets" type="checkbox"${useSecrets ? " checked" : ""} style="width:16px;height:16px"> Mis credenciales IBKR ya están guardadas como Secrets en Cloudflare</label>`;
 
   if (!useSecrets) {
@@ -549,7 +798,6 @@ function autoConnectionSettings(state, c, ctx) {
       "</div>";
   }
 
-  // Símbolos de activos abiertos
   if (c.assets.length) {
     h += '<div style="margin-top:14px;padding-top:10px;border-top:1px solid var(--line)"><b style="font-size:13px">Símbolos de cotización</b>' +
       '<div class="note">Yahoo Finance: Xetra termina en <code>.DE</code>, Ámsterdam en <code>.AS</code>, Milán en <code>.MI</code>, EE. UU. sin sufijo.</div>';
@@ -563,7 +811,6 @@ function autoConnectionSettings(state, c, ctx) {
     h += '<div class="note" style="margin-top:10px">Cuando tengas posiciones abiertas podrás ajustar sus símbolos de cotización aquí.</div>';
   }
 
-  // Respaldo opcional Alpha Vantage (plegado)
   h += '<details class="acc-box" style="margin-top:14px;background:var(--bg)"><summary>Respaldo sin Worker: Alpha Vantage</summary>' +
     '<p class="note" style="font-size:12px">Solo se usa si dejas vacía la URL del Worker (25 consultas/día, Xetra termina en .DEX).</p>' +
     `<label class="f">Clave de Alpha Vantage<input id="av-key" type="password" autocomplete="off" autocapitalize="off" spellcheck="false" value="${esc(getApiKey())}"></label>` +
@@ -578,14 +825,13 @@ function bankSettings(ctx) {
   const readyWorker = Boolean(getWorkerUrl() && getWorkerKey());
 
   let h = '<section class="panel"><h3 style="font-size:15px">Cuentas bancarias (PSD2 solo saldo)</h3>' +
-    '<p class="note" style="font-size:13px">Usa Open Banking europeo regulado (Enable Banking). Puedes conectar varias cuentas (ej. imagin y Trade Republic). Solo solicita <b>lectura de saldo</b>, sin movimientos ni pagos.</p>';
+    '<p class="note" style="font-size:13px">Usa Open Banking europeo regulado (Enable Banking). Elige si cada cuenta se muestra en <b>Banco</b> o en <b>Cuenta remunerada</b>.</p>';
 
   if (!readyWorker) {
     h += '<div class="note" style="color:var(--orange)">Configura arriba la URL del Worker y tu clave personal (WORKER_SECRET) antes de conectar tus bancos.</div>';
     return h + "</section>";
   }
 
-  // Selector de cuentas si un banco devolvió varias tras autorizar
   if (ctx.bankPendingAccounts && ctx.bankPendingAccounts.length) {
     h += '<div class="note" style="color:var(--ink);font-size:13px;margin-top:10px"><b>Elige qué cuenta quieres añadir:</b></div>';
     ctx.bankPendingAccounts.forEach((acc) => {
@@ -598,15 +844,21 @@ function bankSettings(ctx) {
     accounts.forEach((a) => {
       const hasBal = typeof a.balance === "number" && isFinite(a.balance);
       const days = bankConsentDaysLeft(a);
+      const cat = a.category || inferBankCategory(a.label, a.aspspName);
       const subParts = [];
       if (a.updatedAt) subParts.push(fmtShortTs(a.updatedAt));
       if (days !== null) subParts.push(a.expired ? "caducado" : `${Math.max(0, days)} días PSD2`);
-      const actions = `<div style="display:flex;gap:10px;justify-content:flex-end;margin-top:4px">` +
+      const catPills = `<div class="pills" style="margin-top:6px">` +
+        `<button type="button" data-act="bank-cat" data-cat="checking" data-uid="${esc(a.uid)}" data-label="${esc(a.label)}" class="${cat === "checking" ? "on" : ""}">Banco</button>` +
+        `<button type="button" data-act="bank-cat" data-cat="savings" data-uid="${esc(a.uid)}" data-label="${esc(a.label)}" class="${cat === "savings" ? "on" : ""}">Remunerada</button>` +
+        `</div>`;
+      const actions = `<div style="display:flex;gap:10px;justify-content:flex-end;margin-top:6px">` +
         `<button class="linkbtn" data-act="bank-reauth" data-aspsp="${esc(a.aspspName || "")}" data-country="${esc(a.country || "ES")}">Renovar</button>` +
         `<button class="linkbtn" style="color:var(--neg)" data-act="bank-remove" data-uid="${esc(a.uid)}" data-label="${esc(a.label)}">Quitar</button>` +
         `</div>`;
       h += `<div class="li"><span class="k"><b style="color:var(--ink)">${esc(a.label)}</b>` +
         (subParts.length ? `<span class="s">${esc(subParts.join(" · "))}</span>` : "") +
+        catPills +
         `</span><span class="v">${hasBal ? eur.format(a.balance) : "Sin consultar"}${actions}</span></div>`;
     });
     h += "</div>";
@@ -616,11 +868,10 @@ function bankSettings(ctx) {
     if (secretStr) {
       h += '<details class="acc-box" style="background:var(--bg)"><summary>Guardar en Cloudflare (Secret EB_ACCOUNTS)</summary>' +
         `<p class="note" style="word-break:break-all;font-family:var(--mono)">${esc(secretStr)}</p>` +
-        '<p class="note">Pega este valor como Secret <code>EB_ACCOUNTS</code> en tu Worker para que todas tus cuentas aparezcan automáticamente en móvil y Mac al pulsar Probar conexión.</p></details>';
+        '<p class="note">Pega este valor como Secret <code>EB_ACCOUNTS</code> en tu Worker para que todas tus cuentas aparezcan automáticamente en móvil y Mac.</p></details>';
     }
   }
 
-  // Bloque siempre disponible para añadir otro banco (ej. Trade Republic)
   const cc = ctx.bankCountry || "ES";
   const countries = [
     ["ES", "España (ES)"],
