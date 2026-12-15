@@ -3,7 +3,7 @@
 import { DATE_RE, clampNum } from "./format.js";
 
 export const LS_KEY = "mi-cartera.v1";
-export const APP_VERSION = "22";
+export const APP_VERSION = "23";
 
 export function blank() {
   return {

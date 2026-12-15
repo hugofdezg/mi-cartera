@@ -586,9 +586,17 @@ async function initBankAndAutoRefresh() {
     await runQuotes(true);
   }
 
-  // 4. Si el banco está conectado y el saldo tiene > 6 h (respetando límite PSD2 4/día), refrescarlo
-  if (!cb && needsAutoBankRefresh(ctx.bank)) {
-    await runBankRefresh(true);
+  // 4. Sincronizar lista de cuentas guardadas en Cloudflare (EB_ACCOUNTS) y refrescar saldos si tienen > 6 h
+  if (!cb) {
+    const prevCount = (ctx.bank.accounts || []).length;
+    const synced = await syncSecretBankAccounts(ctx.bank);
+    if (synced.ok) {
+      ctx.bank = synced.bank;
+      if (ctx.bank.accounts.length !== prevCount) render();
+    }
+    if (needsAutoBankRefresh(ctx.bank)) {
+      await runBankRefresh(true);
+    }
   }
 }
 

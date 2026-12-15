@@ -133,10 +133,11 @@ export function needsAutoBankRefresh(b, maxAgeMs = 6 * 60 * 60 * 1000) {
 export function upsertBankAccount(b, incoming) {
   const bank = normalizeBank(b);
   const acc = blankBankAccount(incoming);
-  const idx = bank.accounts.findIndex((x) =>
-    (acc.uid && x.uid && x.uid === acc.uid) ||
-    (!x.uid && x.fromSecret && acc.aspspName && x.aspspName === acc.aspspName)
-  );
+  let idx = bank.accounts.findIndex((x) => acc.uid && x.uid && x.uid === acc.uid);
+  // Si había una cuenta migrada de v21 sin UID (solo fromSecret), fusionarla limpiamente
+  if (idx < 0 && acc.fromSecret) {
+    idx = bank.accounts.findIndex((x) => !x.uid && x.fromSecret);
+  }
   if (idx >= 0) {
     bank.accounts[idx] = Object.assign({}, bank.accounts[idx], acc, {
       balance: acc.balance !== null ? acc.balance : bank.accounts[idx].balance,
