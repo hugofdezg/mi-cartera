@@ -751,11 +751,13 @@ document.addEventListener("change", (e) => {
   if (id === "worker-url") {
     setWorkerUrl(e.target.value);
     ctx.workerMsg = "";
+    render();
     showToast("URL del Worker guardada en este dispositivo.");
     return;
   }
   if (id === "worker-key") {
     setWorkerKey(e.target.value);
+    render();
     showToast("Clave del Worker guardada en este dispositivo.");
     return;
   }
