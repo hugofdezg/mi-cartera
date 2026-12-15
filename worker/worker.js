@@ -459,11 +459,41 @@ async function handleBankSession(request, env, corsH) {
   return jsonResp({ accounts, validUntil }, 200, corsH);
 }
 
+function parseSecretBankAccounts(env) {
+  const list = [];
+  const rawMulti = env && env.EB_ACCOUNTS ? String(env.EB_ACCOUNTS).trim() : "";
+  if (rawMulti) {
+    rawMulti.split(",").forEach((entry) => {
+      const part = entry.trim();
+      if (!part) return;
+      const sep = part.lastIndexOf(":");
+      if (sep > 0) {
+        const label = part.slice(0, sep).trim();
+        const uid = part.slice(sep + 1).trim();
+        if (UUID_RE.test(uid)) list.push({ label: label || "Cuenta bancaria", uid });
+      } else if (UUID_RE.test(part)) {
+        list.push({ label: "Cuenta bancaria", uid: part });
+      }
+    });
+  }
+  const single = env && env.EB_ACCOUNT_ID ? String(env.EB_ACCOUNT_ID).trim() : "";
+  if (single && UUID_RE.test(single) && !list.some((a) => a.uid === single)) {
+    list.push({ label: "imagin", uid: single });
+  }
+  return list;
+}
+
 async function handleBankBalance(request, env, corsH) {
-  const uid = String((env && env.EB_ACCOUNT_ID) || request.headers.get("X-Bank-Account") || "").trim();
+  const secretAccounts = parseSecretBankAccounts(env);
+  const reqUid = String(request.headers.get("X-Bank-Account") || "").trim();
+  const uid = reqUid || (secretAccounts[0] ? secretAccounts[0].uid : "");
+
   if (!uid || !UUID_RE.test(uid)) {
     return jsonResp({ error: "No hay cuenta bancaria conectada." }, 400, corsH);
   }
+  // Si hay cuentas fijadas en Secrets (EB_ACCOUNTS / EB_ACCOUNT_ID) y se pide por índice/UID,
+  // seguimos permitiendo consultar el UID recibido en X-Bank-Account (ej. al vincular una nueva cuenta)
+  // o cualquiera de los secretos configurados.
 
   // Reenviar IP del usuario (PSU) cuando la petición es activa para respetar límites PSD2
   const psuHeaders = {};
@@ -476,7 +506,7 @@ async function handleBankBalance(request, env, corsH) {
   if (!res.ok) {
     const expired = res.status === 401 || res.status === 403;
     const msg = expired
-      ? "El permiso PSD2 ha caducado o fue revocado. Vuelve a autorizar en Más → Cuenta bancaria."
+      ? "El permiso PSD2 ha caducado o fue revocado. Vuelve a autorizar en Más → Cuentas bancarias."
       : ((res.data && (res.data.message || res.data.error)) || `Error al leer saldo (HTTP ${res.status})`);
     return jsonResp({ error: msg, expired }, res.status >= 400 && res.status < 600 ? res.status : 502, corsH);
   }
@@ -493,12 +523,19 @@ async function handleBankBalance(request, env, corsH) {
   }
 
   return jsonResp({
+    uid,
     balance: amount,
     currency,
     balanceType: picked.balance_type || "",
     referenceDate: picked.reference_date || "",
     fetchedAt: Date.now()
   }, 200, corsH);
+}
+
+async function handleBankAccountsMeta(env, corsH) {
+  const secretAccounts = parseSecretBankAccounts(env);
+  // Devuelve solo etiquetas y UIDs opacos (nunca IBANs ni claves) — protegido por WORKER_SECRET
+  return jsonResp({ accounts: secretAccounts }, 200, corsH);
 }
 
 export default {
@@ -515,12 +552,14 @@ export default {
     }
 
     if (request.method === "GET" && url.pathname === "/health") {
+      const secretAccounts = parseSecretBankAccounts(env);
       return jsonResp({
         ok: true,
         requiresKey: Boolean(env && env.WORKER_SECRET),
         hasIbkrSecrets: Boolean(env && env.IBKR_FLEX_TOKEN && env.IBKR_QUERY_ID),
         hasBankSecrets: Boolean(env && env.EB_APP_ID && env.EB_PRIVATE_KEY && env.WORKER_SECRET),
-        hasBankAccountSecret: Boolean(env && env.EB_ACCOUNT_ID)
+        hasBankAccountSecret: secretAccounts.length > 0,
+        bankAccountsCount: secretAccounts.length
       }, 200, corsH);
     }
 
@@ -546,6 +585,9 @@ export default {
       }
       if (request.method === "GET" && url.pathname === "/bank/balance") {
         return handleBankBalance(request, env, corsH);
+      }
+      if (request.method === "GET" && url.pathname === "/bank/accounts") {
+        return handleBankAccountsMeta(env, corsH);
       }
       return jsonResp({ error: "Ruta bancaria no encontrada." }, 404, corsH);
     }

@@ -11,7 +11,9 @@ import {
   getIbkrQueryId, getIbkrToken, getIbkrUseSecrets, getLastIbkrSync,
   getWorkerKey, getWorkerUrl, isAutoSyncEnabled, isIbkrConfigured
 } from "./ibkr.js";
-import { bankConsentDaysLeft, isBankConnected } from "./bank.js";
+import {
+  bankConsentDaysLeft, formatEbAccountsSecret, hasBankAccounts, totalBankBalance
+} from "./bank.js";
 import { APP_VERSION } from "./state.js";
 
 function metric(k, v, sub = "", c = "", wide = false) {
@@ -119,33 +121,50 @@ function quoteBlock(ctx) {
 
 function bankSummaryPanel(c, ctx) {
   const b = ctx.bank;
-  if (!b || (!isBankConnected(b) && b.balance === null)) return "";
-  const days = bankConsentDaysLeft(b);
-  const hasBal = typeof b.balance === "number" && isFinite(b.balance);
-  const totalWealth = hasBal ? c.total + b.balance : null;
+  if (!hasBankAccounts(b)) return "";
+  const totalBank = totalBankBalance(b);
+  const totalWealth = totalBank !== null ? c.total + totalBank : null;
+  const multi = b.accounts.length > 1;
 
-  let h = `<div class="sec-h" style="padding:0 0 6px"><b>${esc(b.accountLabel || "Cuenta bancaria")}</b>` +
-    `<button class="linkbtn" data-act="bank-refresh"${ctx.bankBusy ? " disabled" : ""}>${ctx.bankBusy ? "Actualizando…" : "Actualizar saldo"}</button></div>`;
+  let h = `<div class="sec-h" style="padding:0 0 6px"><b>${multi ? `Cuentas bancarias (${b.accounts.length})` : esc(b.accounts[0].label || "Cuenta bancaria")}</b>` +
+    `<button class="linkbtn" data-act="bank-refresh"${ctx.bankBusy ? " disabled" : ""}>${ctx.bankBusy ? "Actualizando…" : (multi ? "Actualizar saldos" : "Actualizar saldo")}</button></div>`;
 
   h += '<div class="ledger">';
-  h += li("Saldo disponible", hasBal ? `<b>${eur.format(b.balance)}</b>` : "Sin consultar", b.updatedAt ? `actualizado ${fmtShortTs(b.updatedAt)}` : "");
-  if (totalWealth !== null) {
-    h += li("Patrimonio total (Cartera + Banco)", `<b class="pos">${eur.format(totalWealth)}</b>`, `cartera ${eur.format(c.total)} + banco ${eur.format(b.balance)}`);
+  const warnings = [];
+  b.accounts.forEach((a) => {
+    const hasBal = typeof a.balance === "number" && isFinite(a.balance);
+    const days = bankConsentDaysLeft(a);
+    const subParts = [];
+    if (a.updatedAt) subParts.push(`act. ${fmtShortTs(a.updatedAt)}`);
+    if (days !== null && !a.expired) subParts.push(`PSD2 ${days} d.`);
+    if (a.expired) subParts.push("permiso caducado");
+    h += li(esc(a.label || a.aspspName || "Cuenta"), hasBal ? `<b>${eur.format(a.balance)}</b>` : "Sin consultar", subParts.join(" · "));
+    if (a.expired || (days !== null && days <= 14)) {
+      warnings.push({ a, days });
+    }
+  });
+  if (multi && totalBank !== null) {
+    h += li("Total en bancos", `<b>${eur.format(totalBank)}</b>`);
   }
-  if (days !== null && !b.expired) {
-    h += li("Permiso PSD2 (solo saldo)", days > 14 ? `válido ${days} días` : `<span class="neg">caduca en ${Math.max(0, days)} días</span>`);
+  if (totalWealth !== null) {
+    h += li(
+      multi ? "Patrimonio total (Cartera + Bancos)" : "Patrimonio total (Cartera + Banco)",
+      `<b class="pos">${eur.format(totalWealth)}</b>`,
+      `cartera ${eur.format(c.total)} + bancos ${eur.format(totalBank)}`
+    );
   }
   h += "</div>";
 
-  if (b.expired || (days !== null && days <= 14)) {
-    h += `<div class="warn-box">${b.expired ? "El permiso bancario PSD2 ha caducado." : `Tu permiso PSD2 caduca en ${Math.max(0, days)} días.`} ` +
-      '<button class="linkbtn" data-act="bank-reauth" style="color:var(--ink);text-decoration:underline;margin-left:4px">Renovar ahora</button></div>';
-  }
+  warnings.forEach(({ a, days }) => {
+    h += `<div class="warn-box">${esc(a.label)}: ${a.expired ? "el permiso PSD2 ha caducado." : `caduca en ${Math.max(0, days)} días.`} ` +
+      `<button class="linkbtn" data-act="bank-reauth" data-aspsp="${esc(a.aspspName || "")}" data-country="${esc(a.country || "ES")}" style="color:var(--ink);text-decoration:underline;margin-left:4px">Renovar</button></div>`;
+  });
+
   if (ctx.bankMsg) {
     h += `<div class="note" style="font-size:13px;color:var(--ink)">${esc(ctx.bankMsg)}</div>`;
   }
-  h += '<div class="note">El saldo bancario se muestra aparte y no altera la rentabilidad (P&amp;L ni TIR) de tus inversiones.</div>';
-  return panelSec("Cuenta bancaria (PSD2)", h);
+  h += '<div class="note">Los saldos bancarios se muestran aparte y no alteran la rentabilidad (P&amp;L ni TIR) de tus inversiones.</div>';
+  return panelSec(multi ? "Cuentas bancarias (PSD2)" : "Cuenta bancaria (PSD2)", h);
 }
 
 export function viewResumen(state, c, ctx) {
@@ -555,53 +574,76 @@ function autoConnectionSettings(state, c, ctx) {
 
 function bankSettings(ctx) {
   const b = ctx.bank;
-  const connected = isBankConnected(b);
-  const days = bankConsentDaysLeft(b);
+  const accounts = (b && b.accounts) || [];
   const readyWorker = Boolean(getWorkerUrl() && getWorkerKey());
 
-  let h = '<section class="panel"><h3 style="font-size:15px">Cuenta bancaria (imagin / PSD2 solo saldo)</h3>' +
-    '<p class="note" style="font-size:13px">Usa Open Banking europeo regulado (Enable Banking). Solo solicita permiso de <b>lectura de saldo</b> (sin movimientos, sin pagos y sin guardar tu IBAN). Exige <code>WORKER_SECRET</code> activo en Cloudflare.</p>';
+  let h = '<section class="panel"><h3 style="font-size:15px">Cuentas bancarias (PSD2 solo saldo)</h3>' +
+    '<p class="note" style="font-size:13px">Usa Open Banking europeo regulado (Enable Banking). Puedes conectar varias cuentas (ej. imagin y Trade Republic). Solo solicita <b>lectura de saldo</b>, sin movimientos ni pagos.</p>';
 
   if (!readyWorker) {
-    h += '<div class="note" style="color:var(--orange)">Configura arriba la URL del Worker y tu clave personal (WORKER_SECRET) antes de conectar tu banco.</div>';
+    h += '<div class="note" style="color:var(--orange)">Configura arriba la URL del Worker y tu clave personal (WORKER_SECRET) antes de conectar tus bancos.</div>';
     return h + "</section>";
   }
 
-  // Selector de cuentas si el banco devolvió más de una tras autorizar
+  // Selector de cuentas si un banco devolvió varias tras autorizar
   if (ctx.bankPendingAccounts && ctx.bankPendingAccounts.length) {
-    h += '<div class="note" style="color:var(--ink);font-size:13px;margin-top:10px"><b>Elige qué cuenta quieres mostrar:</b></div>';
+    h += '<div class="note" style="color:var(--ink);font-size:13px;margin-top:10px"><b>Elige qué cuenta quieres añadir:</b></div>';
     ctx.bankPendingAccounts.forEach((acc) => {
       h += `<button class="btn ghost wide" data-act="bank-pick-acc" data-uid="${esc(acc.uid)}" data-label="${esc(acc.label)}" data-ccy="${esc(acc.currency)}">${esc(acc.label)} (${esc(acc.currency)})</button>`;
     });
   }
 
-  if (connected) {
-    const balTxt = typeof b.balance === "number" && isFinite(b.balance) ? eur.format(b.balance) : "Sin consultar";
-    h += '<div class="ledger" style="margin-top:8px">' +
-      li("Cuenta vinculada", esc(b.accountLabel || b.aspspName || "Cuenta bancaria")) +
-      li("Último saldo", balTxt, b.updatedAt ? fmtShortTs(b.updatedAt) : "") +
-      (days !== null ? li("Permiso PSD2", b.expired ? '<span class="neg">Caducado</span>' : `${Math.max(0, days)} días restantes`) : "") +
-      "</div>";
-    h += '<div class="row">' +
-      `<button class="btn" data-act="bank-refresh"${ctx.bankBusy ? " disabled" : ""}>${ctx.bankBusy ? "Actualizando…" : "Actualizar saldo"}</button>` +
-      `<button class="btn ghost" data-act="bank-reauth"${ctx.bankBusy ? " disabled" : ""}>Renovar PSD2</button>` +
-      "</div>";
-    if (b.accountUid && !b.useAccountSecret) {
-      h += '<details class="acc-box" style="background:var(--bg)"><summary>UID opaco (opcional para Secret EB_ACCOUNT_ID)</summary>' +
-        `<p class="note" style="word-break:break-all;font-family:var(--mono)">${esc(b.accountUid)}</p>` +
-        '<p class="note">Si quieres, puedes guardar este UID en Cloudflare como Secret <code>EB_ACCOUNT_ID</code> para que ni siquiera quede en el navegador.</p></details>';
-    }
-    h += '<button class="btn danger wide" data-act="bank-disconnect">Desconectar cuenta bancaria</button>';
-  } else {
-    h += `<label class="f">Buscar banco español (ej. imagin o CaixaBank)<input id="bank-search" autocomplete="off" value="${esc(ctx.bankQuery || "imagin")}" placeholder="imagin"></label>` +
-      `<button class="btn ghost wide" data-act="bank-search"${ctx.bankBusy ? " disabled" : ""}>${ctx.bankBusy ? "Buscando…" : "Buscar banco en Enable Banking"}</button>`;
-    if (ctx.bankAspsps && ctx.bankAspsps.length) {
-      h += '<div class="note" style="color:var(--ink);margin-top:10px">Pulsa tu banco para autorizar solo lectura de saldo en su app oficial:</div>';
-      ctx.bankAspsps.forEach((a) => {
-        h += `<button class="btn wide" data-act="bank-connect" data-aspsp="${esc(a.name)}">Conectar con ${esc(a.name)}</button>`;
-      });
+  if (accounts.length) {
+    h += '<div class="ledger" style="margin-top:8px">';
+    accounts.forEach((a) => {
+      const hasBal = typeof a.balance === "number" && isFinite(a.balance);
+      const days = bankConsentDaysLeft(a);
+      const subParts = [];
+      if (a.updatedAt) subParts.push(fmtShortTs(a.updatedAt));
+      if (days !== null) subParts.push(a.expired ? "caducado" : `${Math.max(0, days)} días PSD2`);
+      const actions = `<div style="display:flex;gap:10px;justify-content:flex-end;margin-top:4px">` +
+        `<button class="linkbtn" data-act="bank-reauth" data-aspsp="${esc(a.aspspName || "")}" data-country="${esc(a.country || "ES")}">Renovar</button>` +
+        `<button class="linkbtn" style="color:var(--neg)" data-act="bank-remove" data-uid="${esc(a.uid)}" data-label="${esc(a.label)}">Quitar</button>` +
+        `</div>`;
+      h += `<div class="li"><span class="k"><b style="color:var(--ink)">${esc(a.label)}</b>` +
+        (subParts.length ? `<span class="s">${esc(subParts.join(" · "))}</span>` : "") +
+        `</span><span class="v">${hasBal ? eur.format(a.balance) : "Sin consultar"}${actions}</span></div>`;
+    });
+    h += "</div>";
+    h += `<button class="btn wide" data-act="bank-refresh"${ctx.bankBusy ? " disabled" : ""}>${ctx.bankBusy ? "Actualizando…" : (accounts.length > 1 ? "Actualizar todos los saldos" : "Actualizar saldo ahora")}</button>`;
+
+    const secretStr = formatEbAccountsSecret(b);
+    if (secretStr) {
+      h += '<details class="acc-box" style="background:var(--bg)"><summary>Guardar en Cloudflare (Secret EB_ACCOUNTS)</summary>' +
+        `<p class="note" style="word-break:break-all;font-family:var(--mono)">${esc(secretStr)}</p>` +
+        '<p class="note">Pega este valor como Secret <code>EB_ACCOUNTS</code> en tu Worker para que todas tus cuentas aparezcan automáticamente en móvil y Mac al pulsar Probar conexión.</p></details>';
     }
   }
+
+  // Bloque siempre disponible para añadir otro banco (ej. Trade Republic)
+  const cc = ctx.bankCountry || "ES";
+  const countries = [
+    ["ES", "España (ES)"],
+    ["DE", "Alemania (DE)"],
+    ["IE", "Irlanda (IE)"],
+    ["NL", "Países Bajos (NL)"],
+    ["FR", "Francia (FR)"],
+    ["IT", "Italia (IT)"],
+    ["PT", "Portugal (PT)"]
+  ];
+  h += `<div style="margin-top:14px;padding-top:10px;border-top:1px solid var(--line)"><b style="font-size:13px">${accounts.length ? "Añadir otra cuenta bancaria" : "Conectar cuenta bancaria"}</b>` +
+    '<div class="two" style="margin-top:4px">' +
+      `<label class="f">País del banco<select id="bank-country">${countries.map(([v, l]) => `<option value="${v}"${cc === v ? " selected" : ""}>${l}</option>`).join("")}</select></label>` +
+      `<label class="f">Nombre del banco<input id="bank-search" autocomplete="off" value="${esc(ctx.bankQuery || "")}" placeholder="Trade Republic, imagin…"></label>` +
+    "</div>" +
+    `<button class="btn ghost wide" data-act="bank-search"${ctx.bankBusy ? " disabled" : ""}>${ctx.bankBusy ? "Buscando…" : "Buscar banco en Enable Banking"}</button>`;
+  if (ctx.bankAspsps && ctx.bankAspsps.length) {
+    h += '<div class="note" style="color:var(--ink);margin-top:10px">Pulsa tu banco para autorizar solo lectura de saldo en su app oficial:</div>';
+    ctx.bankAspsps.forEach((a) => {
+      h += `<button class="btn wide" data-act="bank-connect" data-aspsp="${esc(a.name)}" data-country="${esc(a.country || cc)}">Conectar con ${esc(a.name)} (${esc(a.country || cc)})</button>`;
+    });
+  }
+  h += "</div>";
 
   if (ctx.bankMsg) {
     h += `<div class="note" style="font-size:13px;color:var(--ink)">${esc(ctx.bankMsg)}</div>`;

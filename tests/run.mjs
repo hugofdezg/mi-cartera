@@ -5,7 +5,10 @@ import { compute, computeXirr, projSeries, recordSnapshot } from "../js/calc.js"
 import { mergeState } from "../js/sync.js";
 import { normalizeYahooSymbol, setManualPrice } from "../js/quotes.js";
 import { applyIbkrData, inferYahooSymbol, parseIbkrFlexXml } from "../js/ibkr.js";
-import { bankConsentDaysLeft, blankBank, generateCsrfState, validateCallbackState } from "../js/bank.js";
+import {
+  bankConsentDaysLeft, blankBankAccount, formatEbAccountsSecret,
+  generateCsrfState, normalizeBank, totalBankBalance, upsertBankAccount, validateCallbackState
+} from "../js/bank.js";
 import { csvDiv, csvOps, csvTrf } from "../js/export.js";
 
 let passed = 0;
@@ -343,10 +346,22 @@ test("bank.js valida estado CSRF, caducidad de 15 min y días restantes PSD2", (
   assert(validateCallbackState(st, { state: st, ts: now - 20 * 60 * 1000 }, now) === false, "estado caducado (>15m) rechazado");
   assert(validateCallbackState(st, null, now) === false, "sin estado guardado rechazado");
 
-  const b = blankBank();
+  const b = blankBankAccount();
   b.validUntil = new Date(now + 45 * 86400 * 1000).toISOString();
   const days = bankConsentDaysLeft(b, now);
   assert(days === 45, "calcula 45 días restantes de permiso PSD2");
+});
+
+// 18. Multi-cuenta bancaria: migración v21 -> v22, suma total y formato EB_ACCOUNTS
+test("bank.js migra cuenta única v21, suma múltiples bancos y formatea EB_ACCOUNTS", () => {
+  const legacy = { accountUid: "uid-imagin-1", accountLabel: "imagin ••••1234", aspspName: "imagin", balance: 1200.5, currency: "EUR", updatedAt: 1000 };
+  let b = normalizeBank(legacy);
+  assert(b.accounts.length === 1 && b.accounts[0].uid === "uid-imagin-1", "migra cuenta única v21");
+
+  b = upsertBankAccount(b, { uid: "uid-tr-2", label: "Trade Republic ••••9876", aspspName: "Trade Republic", country: "DE", balance: 3500.25 });
+  assert(b.accounts.length === 2, "mantiene ambas cuentas sin sobrescribir");
+  assertNear(totalBankBalance(b), 4700.75, 1e-6, "suma total bancos");
+  assert(formatEbAccountsSecret(b) === "imagin:uid-imagin-1,Trade Republic:uid-tr-2", "formato EB_ACCOUNTS correcto");
 });
 
 out(`\nResultado: ${passed} pasados, ${failed} fallidos.`);

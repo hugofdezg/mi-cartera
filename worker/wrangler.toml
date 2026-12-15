@@ -12,4 +12,5 @@ ALLOWED_ORIGINS = "https://hugofdezg.github.io,http://localhost:8000"
 # - IBKR_QUERY_ID    (IBKR Flex Query ID)
 # - EB_APP_ID        (Application ID de Enable Banking PSD2)
 # - EB_PRIVATE_KEY   (Clave privada RSA .pem de Enable Banking)
-# - EB_ACCOUNT_ID    (opcional: UID de tu cuenta bancaria para no guardarlo ni siquiera en el navegador)
+# - EB_ACCOUNT_ID    (opcional: UID de tu cuenta principal si solo usas una)
+# - EB_ACCOUNTS      (opcional multi-cuenta: ej. "imagin:uid1,Trade Republic:uid2")

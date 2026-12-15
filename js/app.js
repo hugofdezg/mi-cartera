@@ -12,8 +12,9 @@ import {
   setWorkerKey, setWorkerUrl, syncIbkrFlex, testWorkerConnection
 } from "./ibkr.js";
 import {
-  clearBank, fetchBankBalance, fetchSpanishBanks, handleBankCallbackIfPresent,
-  loadBank, needsAutoBankRefresh, saveBank, startBankAuth
+  fetchAllBankBalances, fetchBankBalance, fetchSpanishBanks, handleBankCallbackIfPresent,
+  loadBank, needsAutoBankRefresh, removeBankAccount, startBankAuth,
+  syncSecretBankAccounts, upsertBankAccount
 } from "./bank.js";
 import { buildXlsx, csvDiv, csvOps, csvTrf, saveFile } from "./export.js";
 import { opsListHtml, projOut, trfListHtml, viewMas, viewOps, viewProy, viewResumen, viewTrf } from "./ui.js";
@@ -32,9 +33,11 @@ const ctx = {
   bank: loadBank(),
   bankBusy: false,
   bankMsg: "",
-  bankQuery: "imagin",
+  bankCountry: "ES",
+  bankQuery: "Trade Republic",
   bankAspsps: [],
-  bankPendingAccounts: []
+  bankPendingAccounts: [],
+  bankPendingMeta: null
 };
 
 let fOps = { q: "", year: "", asset: "", kind: "", sort: "date-desc" };
@@ -502,8 +505,8 @@ async function runTestWorker() {
   const res = await testWorkerConnection();
   ctx.workerMsg = res.msg;
   if (res.ok && res.hasBankAccountSecret) {
-    ctx.bank.useAccountSecret = true;
-    saveBank(ctx.bank);
+    const synced = await syncSecretBankAccounts(ctx.bank);
+    ctx.bank = synced.bank;
   }
   render();
   showToast(res.msg, !res.ok);
@@ -512,25 +515,27 @@ async function runTestWorker() {
 async function runBankSearch() {
   if (ctx.bankBusy) return;
   const inp = document.getElementById("bank-search");
+  const sel = document.getElementById("bank-country");
   if (inp) ctx.bankQuery = inp.value.trim();
+  if (sel) ctx.bankCountry = sel.value || "ES";
   ctx.bankBusy = true;
   ctx.bankMsg = "";
   render();
-  const res = await fetchSpanishBanks(ctx.bankQuery || "imagin");
+  const res = await fetchSpanishBanks(ctx.bankQuery, ctx.bankCountry);
   ctx.bankBusy = false;
   ctx.bankAspsps = res.aspsps || [];
   ctx.bankMsg = res.ok
-    ? (ctx.bankAspsps.length ? "" : "No se encontraron bancos con ese nombre. Prueba con «CaixaBank» o deja el campo vacío.")
+    ? (ctx.bankAspsps.length ? "" : `No se encontraron bancos en ${ctx.bankCountry} con «${ctx.bankQuery}». Prueba cambiando de país (ES / DE) o dejando el campo vacío.`)
     : res.msg;
   render();
 }
 
-async function runBankConnect(aspspName) {
+async function runBankConnect(aspspName, country = "ES") {
   if (ctx.bankBusy) return;
   ctx.bankBusy = true;
   ctx.bankMsg = "Iniciando autorización oficial PSD2…";
   render();
-  const res = await startBankAuth(aspspName);
+  const res = await startBankAuth(aspspName, country);
   if (!res.ok) {
     ctx.bankBusy = false;
     ctx.bankMsg = res.msg;
@@ -543,24 +548,25 @@ async function runBankRefresh(silent = false) {
   if (ctx.bankBusy) return;
   ctx.bankBusy = true;
   if (!silent) { ctx.bankMsg = ""; render(); }
-  const res = await fetchBankBalance(ctx.bank);
+  const res = await fetchAllBankBalances(ctx.bank);
   ctx.bankBusy = false;
   ctx.bank = res.bank;
   if (!silent) {
     ctx.bankMsg = res.ok ? "" : res.msg;
     render();
     showToast(res.msg, !res.ok);
-  } else if (res.ok || res.expired) {
+  } else if (res.anyOk || res.expired) {
     render();
   }
 }
 
 async function initBankAndAutoRefresh() {
-  // 1. Procesar retorno de autorización bancaria PSD2 si venimos de imagin / Enable Banking
+  // 1. Procesar retorno de autorización bancaria PSD2 si venimos del banco / Enable Banking
   const cb = await handleBankCallbackIfPresent();
   if (cb) {
     ctx.bank = cb.bank || loadBank();
     ctx.bankPendingAccounts = cb.needsSelection ? (cb.accounts || []) : [];
+    ctx.bankPendingMeta = cb.pendingMeta || null;
     ctx.bankMsg = cb.msg;
     if (cb.needsSelection || !cb.ok) tab = "mas";
     render();
@@ -646,25 +652,37 @@ document.addEventListener("click", (e) => {
   else if (a === "sync-all") runFullRefresh();
   else if (a === "test-worker") runTestWorker();
   else if (a === "bank-search") runBankSearch();
-  else if (a === "bank-connect") runBankConnect(t.dataset.aspsp);
+  else if (a === "bank-connect") runBankConnect(t.dataset.aspsp, t.dataset.country || ctx.bankCountry || "ES");
   else if (a === "bank-reauth") {
-    if (ctx.bank.aspspName) runBankConnect(ctx.bank.aspspName);
+    const aspsp = t.dataset.aspsp || "";
+    const cc = t.dataset.country || "ES";
+    if (aspsp) runBankConnect(aspsp, cc);
     else { tab = "mas"; render(); runBankSearch(); }
   } else if (a === "bank-refresh") runBankRefresh(false);
   else if (a === "bank-pick-acc") {
-    ctx.bank.accountUid = t.dataset.uid || "";
-    ctx.bank.accountLabel = t.dataset.label || ctx.bank.aspspName || "Cuenta bancaria";
-    ctx.bank.currency = t.dataset.ccy || "EUR";
-    ctx.bank.useAccountSecret = false;
+    const meta = ctx.bankPendingMeta || {};
+    ctx.bank = upsertBankAccount(ctx.bank, {
+      uid: t.dataset.uid || "",
+      label: t.dataset.label || meta.aspspName || "Cuenta bancaria",
+      aspspName: meta.aspspName || "",
+      country: meta.country || ctx.bankCountry || "ES",
+      currency: t.dataset.ccy || "EUR",
+      validUntil: meta.validUntil || "",
+      expired: false
+    });
     ctx.bankPendingAccounts = [];
-    saveBank(ctx.bank);
-    runBankRefresh(false);
-  } else if (a === "bank-disconnect") {
-    ctx.bank = clearBank();
-    ctx.bankPendingAccounts = [];
-    ctx.bankMsg = "Cuenta bancaria desconectada de este dispositivo.";
+    ctx.bankPendingMeta = null;
+    fetchBankBalance(ctx.bank, t.dataset.uid).then((r) => {
+      ctx.bank = r.bank;
+      ctx.bankMsg = r.ok ? "" : r.msg;
+      render();
+      showToast(r.msg, !r.ok);
+    });
+  } else if (a === "bank-remove") {
+    ctx.bank = removeBankAccount(ctx.bank, t.dataset.uid || "", t.dataset.label || "");
+    ctx.bankMsg = "Cuenta bancaria quitada de este dispositivo.";
     render();
-    showToast("Cuenta bancaria desconectada.");
+    showToast("Cuenta bancaria quitada.");
   }
   else if (a === "refresh-app") refreshApp();
   else if (a === "goal") openSheet("goal", state.goal && !state.goal.off ? "goal" : null);
@@ -746,6 +764,12 @@ document.addEventListener("change", (e) => {
   }
   if (id === "bank-search") {
     ctx.bankQuery = e.target.value.trim();
+    return;
+  }
+  if (id === "bank-country") {
+    ctx.bankCountry = e.target.value || "ES";
+    ctx.bankAspsps = [];
+    render();
     return;
   }
   if (id === "worker-url") {

@@ -1,4 +1,4 @@
-// Integración bancaria PSD2 (Enable Banking) - Solo lectura de saldo, almacenamiento estrictamente local
+// Integración bancaria PSD2 multi-cuenta (Enable Banking) - Solo lectura de saldo, almacenamiento local
 
 import { DAY_MS } from "./format.js";
 import { getWorkerKey, getWorkerUrl, workerHeaders } from "./ibkr.js";
@@ -6,26 +6,76 @@ import { getWorkerKey, getWorkerUrl, workerHeaders } from "./ibkr.js";
 const K_BANK = "mi-cartera.bank";
 const K_OAUTH = "mi-cartera.bankOauth";
 
-export function blankBank() {
-  return {
+export function blankBankAccount(overrides = {}) {
+  return Object.assign({
+    uid: "",
+    label: "Cuenta bancaria",
     aspspName: "",
-    accountUid: "",
-    accountLabel: "Cuenta bancaria",
+    country: "ES",
     balance: null,
     currency: "EUR",
     updatedAt: 0,
     validUntil: "",
     expired: false,
-    useAccountSecret: false
-  };
+    fromSecret: false
+  }, overrides);
+}
+
+export function blankBank() {
+  return { accounts: [] };
+}
+
+export function normalizeBank(raw) {
+  if (!raw || typeof raw !== "object") return blankBank();
+  // Migración automática desde el formato v20/v21 de una sola cuenta
+  if (!Array.isArray(raw.accounts)) {
+    if (raw.accountUid || raw.useAccountSecret || (typeof raw.balance === "number" && isFinite(raw.balance))) {
+      return {
+        accounts: [blankBankAccount({
+          uid: raw.accountUid || "",
+          label: raw.accountLabel || raw.aspspName || "imagin",
+          aspspName: raw.aspspName || "imagin",
+          country: raw.country || "ES",
+          balance: typeof raw.balance === "number" && isFinite(raw.balance) ? raw.balance : null,
+          currency: raw.currency || "EUR",
+          updatedAt: Number(raw.updatedAt) || 0,
+          validUntil: raw.validUntil || "",
+          expired: Boolean(raw.expired),
+          fromSecret: Boolean(raw.useAccountSecret)
+        })]
+      };
+    }
+    return blankBank();
+  }
+  const seen = new Set();
+  const accounts = [];
+  raw.accounts.forEach((a) => {
+    if (!a || typeof a !== "object") return;
+    const acc = blankBankAccount({
+      uid: String(a.uid || "").trim(),
+      label: String(a.label || a.aspspName || "Cuenta bancaria").trim(),
+      aspspName: String(a.aspspName || "").trim(),
+      country: String(a.country || "ES").toUpperCase().slice(0, 2) || "ES",
+      balance: typeof a.balance === "number" && isFinite(a.balance) ? a.balance : null,
+      currency: String(a.currency || "EUR").toUpperCase(),
+      updatedAt: Number(a.updatedAt) || 0,
+      validUntil: String(a.validUntil || ""),
+      expired: Boolean(a.expired),
+      fromSecret: Boolean(a.fromSecret)
+    });
+    const key = acc.uid || `secret:${acc.label}`;
+    if (seen.has(key)) return;
+    seen.add(key);
+    accounts.push(acc);
+  });
+  return { accounts };
 }
 
 export function loadBank() {
   try {
     const raw = localStorage.getItem(K_BANK);
     if (!raw) return blankBank();
-    const d = JSON.parse(raw);
-    return Object.assign(blankBank(), d && typeof d === "object" ? d : {});
+    return normalizeBank(JSON.parse(raw));
   } catch (e) {
     return blankBank();
   }
@@ -33,7 +83,7 @@ export function loadBank() {
 
 export function saveBank(b) {
   try {
-    localStorage.setItem(K_BANK, JSON.stringify(b));
+    localStorage.setItem(K_BANK, JSON.stringify(normalizeBank(b)));
   } catch (e) {}
 }
 
@@ -45,21 +95,73 @@ export function clearBank() {
   return blankBank();
 }
 
-export function isBankConnected(b) {
-  return Boolean(getWorkerUrl() && getWorkerKey() && b && (b.accountUid || b.useAccountSecret));
+export function hasBankAccounts(b) {
+  return Boolean(b && Array.isArray(b.accounts) && b.accounts.length > 0);
 }
 
-export function bankConsentDaysLeft(b, now = Date.now()) {
-  if (!b || !b.validUntil) return null;
-  const end = Date.parse(b.validUntil);
+export function isBankReady() {
+  return Boolean(getWorkerUrl() && getWorkerKey());
+}
+
+export function totalBankBalance(b) {
+  if (!hasBankAccounts(b)) return null;
+  let sum = 0;
+  let hasAny = false;
+  b.accounts.forEach((a) => {
+    if (typeof a.balance === "number" && isFinite(a.balance)) {
+      sum += a.balance;
+      hasAny = true;
+    }
+  });
+  return hasAny ? sum : null;
+}
+
+export function bankConsentDaysLeft(acc, now = Date.now()) {
+  if (!acc || !acc.validUntil) return null;
+  const end = Date.parse(acc.validUntil);
   if (!isFinite(end)) return null;
   return Math.ceil((end - now) / DAY_MS);
 }
 
 // Límite PSD2: en segundo plano sin interacción directa refrescar como máximo cada 6 h (~4 veces/día)
 export function needsAutoBankRefresh(b, maxAgeMs = 6 * 60 * 60 * 1000) {
-  if (!isBankConnected(b) || b.expired) return false;
-  return !b.updatedAt || (Date.now() - b.updatedAt) > maxAgeMs;
+  if (!isBankReady() || !hasBankAccounts(b)) return false;
+  const now = Date.now();
+  return b.accounts.some((a) => !a.expired && (a.uid || a.fromSecret) && (!a.updatedAt || (now - a.updatedAt) > maxAgeMs));
+}
+
+export function upsertBankAccount(b, incoming) {
+  const bank = normalizeBank(b);
+  const acc = blankBankAccount(incoming);
+  const idx = bank.accounts.findIndex((x) =>
+    (acc.uid && x.uid && x.uid === acc.uid) ||
+    (!x.uid && x.fromSecret && acc.aspspName && x.aspspName === acc.aspspName)
+  );
+  if (idx >= 0) {
+    bank.accounts[idx] = Object.assign({}, bank.accounts[idx], acc, {
+      balance: acc.balance !== null ? acc.balance : bank.accounts[idx].balance,
+      updatedAt: acc.updatedAt || bank.accounts[idx].updatedAt
+    });
+  } else {
+    bank.accounts.push(acc);
+  }
+  saveBank(bank);
+  return bank;
+}
+
+export function removeBankAccount(b, uid, label = "") {
+  const bank = normalizeBank(b);
+  bank.accounts = bank.accounts.filter((a) => (uid ? a.uid !== uid : a.label !== label));
+  saveBank(bank);
+  return bank;
+}
+
+export function formatEbAccountsSecret(b) {
+  if (!hasBankAccounts(b)) return "";
+  return b.accounts
+    .filter((a) => a.uid)
+    .map((a) => `${(a.aspspName || a.label || "Cuenta").replace(/[,:]/g, "").trim()}:${a.uid}`)
+    .join(",");
 }
 
 export function generateCsrfState() {
@@ -75,19 +177,19 @@ export function generateCsrfState() {
 export function validateCallbackState(returnedState, stored, now = Date.now()) {
   if (!returnedState || !stored || !stored.state) return false;
   if (returnedState !== stored.state) return false;
-  // El flujo de autorización caduca a los 15 minutos
   if (!stored.ts || (now - stored.ts) > 15 * 60 * 1000) return false;
   return true;
 }
 
-export async function fetchSpanishBanks(query = "caixa") {
+export async function fetchSpanishBanks(query = "imagin", country = "ES") {
   const base = getWorkerUrl();
   if (!base || !getWorkerKey()) {
     return { ok: false, aspsps: [], msg: "Configura primero la URL y la clave personal (WORKER_SECRET) de tu Worker." };
   }
+  const cc = String(country || "ES").toUpperCase().replace(/[^A-Z]/g, "").slice(0, 2) || "ES";
   try {
     const q = query ? `&q=${encodeURIComponent(query)}` : "";
-    const r = await fetch(`${base}/bank/aspsps?country=ES${q}`, { headers: workerHeaders() });
+    const r = await fetch(`${base}/bank/aspsps?country=${encodeURIComponent(cc)}${q}`, { headers: workerHeaders() });
     const j = await r.json().catch(() => null);
     if (!r.ok) {
       return { ok: false, aspsps: [], msg: (j && j.error) || `Error HTTP ${r.status}` };
@@ -98,27 +200,27 @@ export async function fetchSpanishBanks(query = "caixa") {
   }
 }
 
-export async function startBankAuth(aspspName) {
+export async function startBankAuth(aspspName, country = "ES") {
   const base = getWorkerUrl();
   if (!base || !getWorkerKey()) {
     return { ok: false, msg: "Configura primero la URL y la clave personal (WORKER_SECRET) de tu Worker." };
   }
   if (!aspspName) {
-    return { ok: false, msg: "Selecciona primero tu banco (imagin / CaixaBank)." };
+    return { ok: false, msg: "Selecciona primero tu banco." };
   }
+  const cc = String(country || "ES").toUpperCase().replace(/[^A-Z]/g, "").slice(0, 2) || "ES";
 
   const state = generateCsrfState();
   const redirectUrl = `${window.location.origin}${window.location.pathname}`;
   try {
-    // Usar localStorage (mismo origen, TTL 15 min y borrado de un solo uso) para sobrevivir al salto de app en iOS
-    localStorage.setItem(K_OAUTH, JSON.stringify({ state, aspspName, ts: Date.now() }));
+    localStorage.setItem(K_OAUTH, JSON.stringify({ state, aspspName, country: cc, ts: Date.now() }));
   } catch (e) {}
 
   try {
     const r = await fetch(`${base}/bank/auth`, {
       method: "POST",
       headers: workerHeaders({ "Content-Type": "application/json" }),
-      body: JSON.stringify({ aspspName, country: "ES", redirectUrl, state })
+      body: JSON.stringify({ aspspName, country: cc, redirectUrl, state })
     });
     const j = await r.json().catch(() => null);
     if (!r.ok || !j || !j.url) {
@@ -131,6 +233,30 @@ export async function startBankAuth(aspspName) {
   }
 }
 
+export async function syncSecretBankAccounts(bankObj = null) {
+  let bank = normalizeBank(bankObj || loadBank());
+  const base = getWorkerUrl();
+  if (!base || !getWorkerKey()) return { ok: false, bank, count: 0 };
+  try {
+    const r = await fetch(`${base}/bank/accounts`, { headers: workerHeaders() });
+    if (!r.ok) return { ok: false, bank, count: 0 };
+    const j = await r.json().catch(() => null);
+    const list = (j && Array.isArray(j.accounts)) ? j.accounts : [];
+    list.forEach((sa) => {
+      if (!sa || !sa.uid) return;
+      bank = upsertBankAccount(bank, {
+        uid: sa.uid,
+        label: sa.label || "Cuenta bancaria",
+        aspspName: sa.label || "",
+        fromSecret: true
+      });
+    });
+    return { ok: true, bank, count: list.length };
+  } catch (e) {
+    return { ok: false, bank, count: 0 };
+  }
+}
+
 export async function handleBankCallbackIfPresent() {
   if (typeof window === "undefined" || !window.location || !window.location.search) return null;
   const params = new URLSearchParams(window.location.search);
@@ -139,7 +265,6 @@ export async function handleBankCallbackIfPresent() {
   const errParam = params.get("error");
   if (!code && !errParam) return null;
 
-  // Limpiar de inmediato los parámetros sensibles de la barra de direcciones e historial
   try {
     window.history.replaceState({}, "", window.location.pathname);
   } catch (e) {}
@@ -178,53 +303,58 @@ export async function handleBankCallbackIfPresent() {
       return { ok: false, msg: "El banco no devolvió ninguna cuenta autorizada." };
     }
 
-    const bank = loadBank();
-    bank.aspspName = (stored && stored.aspspName) || bank.aspspName || "imagin";
-    bank.validUntil = j.validUntil || "";
-    bank.expired = false;
+    const aspspName = (stored && stored.aspspName) || "Banco";
+    const country = (stored && stored.country) || "ES";
+    const validUntil = j.validUntil || "";
 
     if (accounts.length === 1) {
-      bank.accountUid = accounts[0].uid;
-      bank.accountLabel = accounts[0].label || bank.aspspName;
-      bank.currency = accounts[0].currency || "EUR";
-      saveBank(bank);
-      const balRes = await fetchBankBalance(bank);
+      let bank = upsertBankAccount(loadBank(), {
+        uid: accounts[0].uid,
+        label: accounts[0].label || aspspName,
+        aspspName,
+        country,
+        currency: accounts[0].currency || "EUR",
+        validUntil,
+        expired: false
+      });
+      const balRes = await fetchBankBalance(bank, accounts[0].uid);
+      bank = balRes.bank;
       return {
         ok: true,
         accounts,
         bank,
-        msg: balRes.ok ? `Cuenta conectada (${bank.accountLabel}) y saldo actualizado.` : `Cuenta conectada (${bank.accountLabel}). ${balRes.msg}`
+        msg: balRes.ok ? `Cuenta añadida (${accounts[0].label || aspspName}) y saldo actualizado.` : `Cuenta añadida (${accounts[0].label || aspspName}). ${balRes.msg}`
       };
     }
 
-    // Si hay varias cuentas, dejar que el usuario elija cuál mostrar
-    saveBank(bank);
     return {
       ok: true,
       needsSelection: true,
+      pendingMeta: { aspspName, country, validUntil },
       accounts,
-      bank,
-      msg: `Se encontraron ${accounts.length} cuentas. Elige la que quieres mostrar en Más → Cuenta bancaria.`
+      bank: loadBank(),
+      msg: `Se encontraron ${accounts.length} cuentas en ${aspspName}. Elige la que quieres añadir en Más → Cuentas bancarias.`
     };
   } catch (e) {
     return { ok: false, msg: "Error de red al finalizar la conexión con el banco." };
   }
 }
 
-export async function fetchBankBalance(bankObj = null) {
-  const bank = bankObj || loadBank();
+export async function fetchBankBalance(bankObj = null, targetUid = "") {
+  const bank = normalizeBank(bankObj || loadBank());
   const base = getWorkerUrl();
   if (!base || !getWorkerKey()) {
     return { ok: false, bank, msg: "Configura la URL y la clave personal del Worker." };
   }
-  if (!bank.accountUid && !bank.useAccountSecret) {
+  const acc = targetUid
+    ? bank.accounts.find((a) => a.uid === targetUid)
+    : bank.accounts[0];
+  if (!acc || (!acc.uid && !acc.fromSecret)) {
     return { ok: false, bank, msg: "No hay ninguna cuenta bancaria vinculada todavía." };
   }
 
   const extra = {};
-  if (!bank.useAccountSecret && bank.accountUid) {
-    extra["X-Bank-Account"] = bank.accountUid;
-  }
+  if (acc.uid) extra["X-Bank-Account"] = acc.uid;
 
   try {
     const r = await fetch(`${base}/bank/balance`, {
@@ -234,19 +364,46 @@ export async function fetchBankBalance(bankObj = null) {
     const j = await r.json().catch(() => null);
     if (!r.ok || !j) {
       if (j && j.expired) {
-        bank.expired = true;
+        acc.expired = true;
         saveBank(bank);
       }
       return { ok: false, bank, expired: Boolean(j && j.expired), msg: (j && j.error) || `Error HTTP ${r.status}` };
     }
 
-    bank.balance = Number(j.balance);
-    bank.currency = j.currency || "EUR";
-    bank.updatedAt = j.fetchedAt || Date.now();
-    bank.expired = false;
+    if (j.uid && !acc.uid) acc.uid = j.uid;
+    acc.balance = Number(j.balance);
+    acc.currency = j.currency || "EUR";
+    acc.updatedAt = j.fetchedAt || Date.now();
+    acc.expired = false;
     saveBank(bank);
-    return { ok: true, bank, msg: "Saldo bancario actualizado." };
+    return { ok: true, bank, msg: `Saldo de ${acc.label} actualizado.` };
   } catch (e) {
-    return { ok: false, bank, msg: "No se pudo conectar con tu Worker para consultar el saldo." };
+    return { ok: false, bank, msg: `No se pudo consultar el saldo de ${acc.label}.` };
   }
+}
+
+export async function fetchAllBankBalances(bankObj = null) {
+  let bank = normalizeBank(bankObj || loadBank());
+  if (!bank.accounts.length) {
+    return { ok: false, bank, msg: "No hay cuentas bancarias conectadas." };
+  }
+  const okLabels = [];
+  const errs = [];
+  let anyExpired = false;
+
+  for (let i = 0; i < bank.accounts.length; i++) {
+    const a = bank.accounts[i];
+    const res = await fetchBankBalance(bank, a.uid);
+    bank = res.bank;
+    if (res.ok) okLabels.push(a.label);
+    else {
+      if (res.expired) anyExpired = true;
+      errs.push(`${a.label}: ${res.msg}`);
+    }
+  }
+
+  const msg = errs.length
+    ? (okLabels.length ? `Actualizado: ${okLabels.join(", ")}. Error en ${errs.join(" · ")}` : errs.join(" · "))
+    : (okLabels.length > 1 ? `Saldos actualizados (${okLabels.join(", ")}).` : "Saldo bancario actualizado.");
+  return { ok: okLabels.length > 0 && !errs.length, anyOk: okLabels.length > 0, expired: anyExpired, bank, msg };
 }
