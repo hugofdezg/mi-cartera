@@ -612,6 +612,14 @@ export function viewProy(state, c) {
 
 // ---------- 3. BANCO (Cuentas corrientes) ----------
 
+function fmtMonthLabel(ym) {
+  const p = String(ym || "").split("-").map(Number);
+  if (p.length !== 2) return String(ym || "");
+  const d = new Date(p[0], p[1] - 1, 1);
+  const txt = d.toLocaleDateString("es-ES", { month: "long", year: "numeric" });
+  return txt.charAt(0).toUpperCase() + txt.slice(1);
+}
+
 export function viewBanco(c, ctx) {
   const accs = accountsByCategory(ctx.bank, "checking");
   const bankBal = bankBalanceByCategory(ctx.bank, "checking");
@@ -633,8 +641,92 @@ export function viewBanco(c, ctx) {
     `<div class="sub">${accs.length} ${accs.length === 1 ? "cuenta conectada" : "cuentas conectadas"} · ${share} de tu patrimonio total (${eur.format(netWorth)})</div>` +
     `</div>`;
 
-  h += `<button class="btn wide" data-act="bank-refresh"${ctx.bankBusy ? " disabled" : ""}>${ctx.bankBusy ? "Actualizando saldo…" : "Actualizar saldo ahora"}</button>`;
+  h += `<button class="btn wide" data-act="bank-refresh-full"${ctx.bankBusy ? " disabled" : ""}>${ctx.bankBusy ? "Actualizando banco…" : "Actualizar saldo e ingresos/gastos"}</button>`;
   if (ctx.bankMsg) h += `<div class="note" style="font-size:13px;color:var(--ink)">${esc(ctx.bankMsg)}</div>`;
+
+  // Agregar flujo de caja del mes actual y totales históricos de las cuentas corrientes
+  const now = new Date();
+  const curYm = `${now.getFullYear()}-${pad2(now.getMonth() + 1)}`;
+  const curMonthName = now.toLocaleDateString("es-ES", { month: "long" });
+  let curIncome = 0;
+  let curExpenses = 0;
+  let curCount = 0;
+  let curUpdatedAt = 0;
+  let hasCashflow = false;
+  const recentAll = [];
+  const histByMonth = {};
+
+  accs.forEach((a) => {
+    if (a.cashflow && a.cashflow.month === curYm) {
+      hasCashflow = true;
+      curIncome += a.cashflow.income || 0;
+      curExpenses += a.cashflow.expenses || 0;
+      curCount += a.cashflow.count || 0;
+      if ((a.cashflow.updatedAt || 0) > curUpdatedAt) curUpdatedAt = a.cashflow.updatedAt;
+      (a.cashflow.recent || []).forEach((m) => recentAll.push(m));
+    }
+    if (a.monthlyTotals && typeof a.monthlyTotals === "object") {
+      Object.keys(a.monthlyTotals).forEach((ym) => {
+        if (ym >= curYm) return;
+        const mt = a.monthlyTotals[ym];
+        if (!mt) return;
+        const agg = histByMonth[ym] || (histByMonth[ym] = { income: 0, expenses: 0, count: 0 });
+        agg.income += mt.income || 0;
+        agg.expenses += mt.expenses || 0;
+        agg.count += mt.count || 0;
+      });
+    }
+  });
+
+  if (hasCashflow) {
+    const curNet = curIncome - curExpenses;
+    const savePct = curIncome > 0 ? pctPlain.format(curNet / curIncome) : "";
+    h += '<div class="mgrid">' +
+      metric(`Ingresos (${curMonthName})`, `+${eur.format(curIncome)}`, "", "pos") +
+      metric(`Gastos (${curMonthName})`, `−${eur.format(curExpenses)}`, "", curExpenses > 0 ? "neg" : "") +
+      metric("Balance del mes", eurS.format(curNet), savePct ? `ahorro ${savePct}` : "", cls(curNet)) +
+      metric("Movimientos", String(curCount), curUpdatedAt ? `act. ${fmtShortTs(curUpdatedAt)}` : "") +
+      "</div>";
+
+    recentAll.sort((a, b) => (a.date < b.date ? 1 : a.date > b.date ? -1 : 0));
+    const top5 = recentAll.slice(0, 5);
+    let recHtml = "";
+    if (!top5.length) {
+      recHtml = `<div class="empty" style="padding:8px 0">Aún no hay movimientos registrados en ${esc(curMonthName)}.</div>`;
+    } else {
+      recHtml = '<div class="list" style="border-top:0">';
+      top5.forEach((m) => {
+        const isIn = m.amount >= 0;
+        const badge = isIn ? '<span class="badge dep">Ingreso</span>' : '<span class="badge wdr">Gasto</span>';
+        recHtml += `<div class="item" style="cursor:default">` +
+          `<div class="l"><div class="t">${badge}${esc(m.counterparty)}</div><div class="d">${fmtDate(m.date)}</div></div>` +
+          `<div class="r"><b class="${isIn ? "pos" : "neg"}">${isIn ? "+" : "−"}${eur.format(Math.abs(m.amount))}</b></div>` +
+          `</div>`;
+      });
+      recHtml += "</div>";
+    }
+    recHtml += '<div class="note">Al terminar el mes, estos movimientos se borran automáticamente y solo se guarda el total mensual.</div>';
+    h += panelSec(`Últimos 5 movimientos (${curMonthName})`, recHtml);
+  } else {
+    h += panelSec(
+      `Ingresos y gastos (${curMonthName})`,
+      '<p class="note" style="margin:0;font-size:13px">Pulsa <b>Actualizar saldo e ingresos/gastos</b> para cargar el resumen del mes y los 5 últimos movimientos de tu cuenta.</p>'
+    );
+  }
+
+  const closedMonths = Object.keys(histByMonth).sort().reverse();
+  if (closedMonths.length) {
+    const mRows = closedMonths.map((ym) => {
+      const m = histByMonth[ym];
+      const net = m.income - m.expenses;
+      return li(
+        esc(fmtMonthLabel(ym)),
+        `<span class="${cls(net)}">${eurS.format(net)}</span>`,
+        `ingr. +${eur.format(m.income)} · gast. −${eur.format(m.expenses)}`
+      );
+    }).join("");
+    h += `<details class="acc-box"><summary>Histórico mensual · solo totales (${closedMonths.length})</summary><div class="ledger">${mRows}</div></details>`;
+  }
 
   let rows = "";
   const warns = [];
@@ -651,7 +743,7 @@ export function viewBanco(c, ctx) {
     if (a.expired || (days !== null && days <= 14)) warns.push({ a, days });
   });
 
-  h += panelSec("Cuentas corrientes conectadas", `<div class="ledger">${rows}</div><div class="note">Conexión PSD2 de solo lectura de saldo (sin movimientos ni pagos). Puedes reclasificar cualquier cuenta en Más.</div>`);
+  h += panelSec("Cuentas corrientes conectadas", `<div class="ledger">${rows}</div><div class="note">Solo lectura vía PSD2. Nunca se almacenan IBANs ni números de tarjeta.</div>`);
 
   warns.forEach(({ a, days }) => {
     h += `<div class="warn-box">${esc(a.label)}: ${a.expired ? "el permiso PSD2 ha caducado." : `caduca en ${Math.max(0, days)} días.`} ` +

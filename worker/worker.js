@@ -6,6 +6,7 @@
 // 5) POST /bank/auth                 -> Inicia consentimiento PSD2 de SOLO SALDO (balances: true, transactions: false)
 // 6) POST /bank/session              -> Intercambia el código OAuth/PSD2 y devuelve solo UID y cuenta enmascarada
 // 7) GET  /bank/balance              -> Consulta únicamente el saldo actual (sin IBAN, sin nombre, sin movimientos)
+// 8) GET  /bank/cashflow             -> Totales de ingresos/gastos (mes actual y anterior) + últimos 5 movimientos del mes actual (sin IBAN/tarjetas)
 //
 // Seguridad:
 // - Restringe CORS a ALLOWED_ORIGINS (tu dominio de GitHub Pages).
@@ -541,6 +542,138 @@ async function handleBankAccountsMeta(env, corsH) {
   return jsonResp({ accounts: secretAccounts }, 200, corsH);
 }
 
+// Elimina cualquier IBAN o número de tarjeta que pudiera venir incrustado en el concepto bancario
+function sanitizeCounterparty(raw) {
+  let s = String(raw || "").replace(/\s+/g, " ").trim();
+  if (!s) return "";
+  s = s.replace(/\b[A-Z]{2}\d{2}[A-Z0-9]{10,30}\b/gi, "[cuenta]");
+  s = s.replace(/\b(?:\d[ -]?){12,19}\b/g, "[tarjeta]");
+  return s.slice(0, 72).trim();
+}
+
+function extractCounterparty(tx, isCredit) {
+  const direct = isCredit
+    ? (tx.debtor && tx.debtor.name)
+    : (tx.creditor && tx.creditor.name);
+  if (direct && String(direct).trim()) return sanitizeCounterparty(direct);
+  const rem = Array.isArray(tx.remittance_information)
+    ? tx.remittance_information.filter(Boolean).join(" · ")
+    : (tx.remittance_information || tx.note || "");
+  const clean = sanitizeCounterparty(rem);
+  return clean || (isCredit ? "Ingreso" : "Gasto");
+}
+
+function pad2(n) {
+  return String(n).padStart(2, "0");
+}
+
+function fmtIsoDate(d) {
+  return `${d.getUTCFullYear()}-${pad2(d.getUTCMonth() + 1)}-${pad2(d.getUTCDate())}`;
+}
+
+async function handleBankCashflow(request, env, corsH) {
+  const secretAccounts = parseSecretBankAccounts(env);
+  const reqUid = String(request.headers.get("X-Bank-Account") || "").trim();
+  const uid = reqUid || (secretAccounts[0] ? secretAccounts[0].uid : "");
+
+  if (!uid || !UUID_RE.test(uid)) {
+    return jsonResp({ error: "No hay cuenta bancaria conectada." }, 400, corsH);
+  }
+
+  const now = new Date();
+  const curYear = now.getUTCFullYear();
+  const curMonthIdx = now.getUTCMonth();
+  const curMonth = `${curYear}-${pad2(curMonthIdx + 1)}`;
+  const prevStartDate = new Date(Date.UTC(curYear, curMonthIdx - 1, 1));
+  const prevMonth = `${prevStartDate.getUTCFullYear()}-${pad2(prevStartDate.getUTCMonth() + 1)}`;
+  const dateFrom = fmtIsoDate(prevStartDate);
+  const dateTo = fmtIsoDate(now);
+
+  const psuHeaders = {};
+  const ip = request.headers.get("CF-Connecting-IP");
+  const ua = request.headers.get("User-Agent");
+  if (ip) psuHeaders["PSU-IP-Address"] = ip;
+  if (ua) psuHeaders["PSU-User-Agent"] = ua.slice(0, 200);
+
+  const allTx = [];
+  let continuationKey = "";
+  for (let page = 0; page < 6; page++) {
+    let path = `/accounts/${encodeURIComponent(uid)}/transactions?date_from=${dateFrom}&date_to=${dateTo}`;
+    if (continuationKey) path += `&continuation_key=${encodeURIComponent(continuationKey)}`;
+    const res = await ebFetch(env, path, { method: "GET" }, psuHeaders);
+    if (!res.ok) {
+      const ebDetail = res.data && (res.data.message || res.data.detail || res.data.error);
+      const ebCode = res.data && res.data.code ? ` [${res.data.code}]` : "";
+      const expired = res.status === 401 || (res.status === 403 && !/rate|limit|exceed/i.test(String(ebDetail || "")));
+      const msg = expired
+        ? `Permiso PSD2 no válido o caducado${ebCode}${ebDetail ? `: ${ebDetail}` : ""}. Renueva en Más → Cuentas bancarias.`
+        : `${ebDetail || `Error al leer movimientos (HTTP ${res.status})`}${ebCode}`;
+      return jsonResp({ error: msg, expired }, res.status >= 400 && res.status < 600 ? res.status : 502, corsH);
+    }
+    const batch = res.data && Array.isArray(res.data.transactions) ? res.data.transactions : [];
+    allTx.push(...batch);
+    continuationKey = (res.data && res.data.continuation_key) ? String(res.data.continuation_key) : "";
+    if (!continuationKey) break;
+  }
+
+  const cur = { month: curMonth, income: 0, expenses: 0, net: 0, count: 0 };
+  const prev = { month: prevMonth, income: 0, expenses: 0, net: 0, count: 0 };
+  const curMovements = [];
+
+  allTx.forEach((tx, idx) => {
+    if (!tx || !tx.transaction_amount) return;
+    // Ignorar operaciones rechazadas/canceladas si el banco las incluye
+    if (tx.status && !/BOOK|PDNG/i.test(String(tx.status))) return;
+    const rawAmt = Number(tx.transaction_amount.amount);
+    if (!isFinite(rawAmt) || rawAmt === 0) return;
+    const absAmt = Math.abs(rawAmt);
+    const ind = String(tx.credit_debit_indicator || "").toUpperCase();
+    const isCredit = ind === "CRDT" ? true : ind === "DBIT" ? false : rawAmt > 0;
+    const date = String(tx.booking_date || tx.value_date || tx.transaction_date || "").slice(0, 10);
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(date)) return;
+    const ym = date.slice(0, 7);
+
+    if (ym === curMonth) {
+      if (isCredit) cur.income += absAmt;
+      else cur.expenses += absAmt;
+      cur.count += 1;
+      curMovements.push({
+        date,
+        amount: isCredit ? absAmt : -absAmt,
+        currency: String(tx.transaction_amount.currency || "EUR").toUpperCase(),
+        counterparty: extractCounterparty(tx, isCredit),
+        order: idx
+      });
+    } else if (ym === prevMonth) {
+      if (isCredit) prev.income += absAmt;
+      else prev.expenses += absAmt;
+      prev.count += 1;
+    }
+  });
+
+  cur.income = +cur.income.toFixed(2);
+  cur.expenses = +cur.expenses.toFixed(2);
+  cur.net = +(cur.income - cur.expenses).toFixed(2);
+
+  prev.income = +prev.income.toFixed(2);
+  prev.expenses = +prev.expenses.toFixed(2);
+  prev.net = +(prev.income - prev.expenses).toFixed(2);
+
+  // Ordenar descendente por fecha y devolver únicamente los 5 últimos movimientos del mes actual
+  curMovements.sort((a, b) => (a.date < b.date ? 1 : a.date > b.date ? -1 : a.order - b.order));
+  const recent = curMovements.slice(0, 5).map(({ date, amount, currency, counterparty }) => ({
+    date, amount, currency, counterparty
+  }));
+
+  return jsonResp({
+    uid,
+    current: cur,
+    previous: prev.count > 0 ? prev : null,
+    recent,
+    fetchedAt: Date.now()
+  }, 200, corsH);
+}
+
 export default {
   async fetch(request, env) {
     const url = new URL(request.url);
@@ -588,6 +721,9 @@ export default {
       }
       if (request.method === "GET" && url.pathname === "/bank/balance") {
         return handleBankBalance(request, env, corsH);
+      }
+      if (request.method === "GET" && url.pathname === "/bank/cashflow") {
+        return handleBankCashflow(request, env, corsH);
       }
       if (request.method === "GET" && url.pathname === "/bank/accounts") {
         return handleBankAccountsMeta(env, corsH);

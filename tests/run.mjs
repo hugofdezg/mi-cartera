@@ -6,10 +6,10 @@ import { mergeState } from "../js/sync.js";
 import { normalizeYahooSymbol, setManualPrice } from "../js/quotes.js";
 import { applyIbkrData, inferYahooSymbol, parseIbkrFlexXml } from "../js/ibkr.js";
 import {
-  accountsByCategory, bankBalanceByCategory, bankConsentDaysLeft, blankBankAccount,
-  formatEbAccountsSecret, generateCsrfState, inferBankCategory, normalizeBank,
-  reconcileSecretBankAccounts, setBankAccountCategory, totalBankBalance,
-  upsertBankAccount, validateCallbackState
+  accountsByCategory, applyBankCashflowResponse, bankBalanceByCategory,
+  bankConsentDaysLeft, blankBankAccount, formatEbAccountsSecret, generateCsrfState,
+  inferBankCategory, normalizeBank, reconcileSecretBankAccounts, rolloverBankCashflow,
+  setBankAccountCategory, totalBankBalance, upsertBankAccount, validateCallbackState
 } from "../js/bank.js";
 import { csvDiv, csvOps, csvTrf } from "../js/export.js";
 
@@ -462,6 +462,29 @@ test("computeRemun contabiliza fecha de inicio y retiradas de saldo día a día"
   assertNear(r.dailyGross, expDailyTodayGross, 1e-9, "interés diario refleja la retirada (1100 €)");
   assertNear(r.accruedMonthGross, expAccruedGross, 1e-9, "devengado real respeta 1600 € días 15-19 y 1100 € días 20-22");
   assertNear(r.fullMonthGross, expFullGross, 1e-9, "mes completo = devengado real + 9 días restantes a 1100 €");
+});
+
+// 24. Flujo de caja bancario: tope 5 movimientos y archivado solo de totales al cambiar de mes
+test("bank.js guarda máx 5 movimientos del mes y al acabar el mes archiva solo el total", () => {
+  let b = normalizeBank({ accounts: [{ uid: "u-im", label: "imagin", aspspName: "imagin", balance: 156.26 }] });
+  const dec15 = new Date(2026, 11, 15);
+  const recent7 = [1, 2, 3, 4, 5, 6, 7].map((i) => ({ date: `2026-12-0${i}`, amount: -10 * i, currency: "EUR", counterparty: `Comercio ${i}` }));
+  b = applyBankCashflowResponse(b, "u-im", {
+    current: { month: "2026-12", income: 1200, expenses: 450, net: 750, count: 7 },
+    previous: { month: "2026-11", income: 1100, expenses: 600, net: 500, count: 14 },
+    recent: recent7,
+    fetchedAt: dec15.getTime()
+  }, dec15);
+
+  const acc = b.accounts[0];
+  assert(acc.cashflow.recent.length === 5, "recorta estrictamente a 5 movimientos");
+  assert(acc.monthlyTotals["2026-11"].net === 500, "guarda total del mes cerrado anterior");
+
+  // Al cambiar a enero 2027, los movimientos de diciembre se borran y solo queda el total de 2026-12
+  rolloverBankCashflow(acc, new Date(2027, 0, 1));
+  assert(acc.cashflow === null, "al acabar el mes borra los movimientos individuales");
+  assert(acc.monthlyTotals["2026-12"].income === 1200 && acc.monthlyTotals["2026-12"].expenses === 450, "archiva solo el total de diciembre");
+  assert(!("recent" in acc.monthlyTotals["2026-12"]), "el archivo mensual nunca guarda movimientos individuales");
 });
 
 out(`\nResultado: ${passed} pasados, ${failed} fallidos.`);

@@ -1,10 +1,67 @@
 // Integración bancaria PSD2 multi-cuenta (Enable Banking) - Solo lectura de saldo, almacenamiento local
 
-import { DAY_MS } from "./format.js";
+import { DAY_MS, pad2 } from "./format.js";
 import { getWorkerKey, getWorkerUrl, workerHeaders } from "./ibkr.js";
 
 const K_BANK = "mi-cartera.bank";
 const K_OAUTH = "mi-cartera.bankOauth";
+
+const YM_RE = /^\d{4}-\d{2}$/;
+
+function currentYm(now = new Date()) {
+  return `${now.getFullYear()}-${pad2(now.getMonth() + 1)}`;
+}
+
+function cleanMonthlyTotal(m) {
+  if (!m || typeof m !== "object") return null;
+  const income = Number(m.income);
+  const expenses = Number(m.expenses);
+  const count = Number(m.count) || 0;
+  if (!isFinite(income) || !isFinite(expenses)) return null;
+  return {
+    income: +Math.max(0, income).toFixed(2),
+    expenses: +Math.max(0, expenses).toFixed(2),
+    net: +(Math.max(0, income) - Math.max(0, expenses)).toFixed(2),
+    count
+  };
+}
+
+function cleanCashflow(cf) {
+  if (!cf || typeof cf !== "object" || !YM_RE.test(String(cf.month || ""))) return null;
+  const base = cleanMonthlyTotal(cf);
+  if (!base) return null;
+  const recent = (Array.isArray(cf.recent) ? cf.recent : []).slice(0, 5).map((r) => {
+    if (!r || typeof r !== "object") return null;
+    const amt = Number(r.amount);
+    if (!isFinite(amt)) return null;
+    return {
+      date: String(r.date || "").slice(0, 10),
+      amount: +amt.toFixed(2),
+      currency: String(r.currency || "EUR").toUpperCase(),
+      counterparty: String(r.counterparty || (amt >= 0 ? "Ingreso" : "Gasto")).slice(0, 72)
+    };
+  }).filter(Boolean);
+  return {
+    month: String(cf.month),
+    ...base,
+    recent,
+    updatedAt: Number(cf.updatedAt) || 0
+  };
+}
+
+export function rolloverBankCashflow(acc, now = new Date()) {
+  if (!acc || typeof acc !== "object") return acc;
+  if (!acc.monthlyTotals || typeof acc.monthlyTotals !== "object") acc.monthlyTotals = {};
+  const ym = currentYm(now);
+  if (acc.cashflow && acc.cashflow.month && acc.cashflow.month < ym) {
+    // Al acabar el mes, archivar SOLO el total numérico y borrar todos los movimientos individuales
+    if (acc.cashflow.count > 0 || acc.cashflow.income > 0 || acc.cashflow.expenses > 0) {
+      acc.monthlyTotals[acc.cashflow.month] = cleanMonthlyTotal(acc.cashflow);
+    }
+    acc.cashflow = null;
+  }
+  return acc;
+}
 
 export function inferBankCategory(label = "", aspspName = "") {
   const txt = `${label} ${aspspName}`;
@@ -26,7 +83,9 @@ export function blankBankAccount(overrides = {}) {
     validUntil: "",
     expired: false,
     fromSecret: false,
-    pendingSecret: false
+    pendingSecret: false,
+    cashflow: null,
+    monthlyTotals: {}
   }, overrides);
 }
 
@@ -65,7 +124,15 @@ export function normalizeBank(raw) {
     const category = a.category === "savings" || a.category === "checking"
       ? a.category
       : inferBankCategory(label, aspspName);
-    const acc = blankBankAccount({
+    const monthlyTotals = {};
+    if (a.monthlyTotals && typeof a.monthlyTotals === "object") {
+      Object.keys(a.monthlyTotals).forEach((k) => {
+        if (!YM_RE.test(k)) return;
+        const t = cleanMonthlyTotal(a.monthlyTotals[k]);
+        if (t) monthlyTotals[k] = t;
+      });
+    }
+    const acc = rolloverBankCashflow(blankBankAccount({
       uid: String(a.uid || "").trim(),
       label,
       aspspName,
@@ -77,8 +144,10 @@ export function normalizeBank(raw) {
       validUntil: String(a.validUntil || ""),
       expired: Boolean(a.expired),
       fromSecret: Boolean(a.fromSecret),
-      pendingSecret: Boolean(a.pendingSecret)
-    });
+      pendingSecret: Boolean(a.pendingSecret),
+      cashflow: cleanCashflow(a.cashflow),
+      monthlyTotals
+    }));
     const key = acc.uid || `secret:${acc.label}`;
     if (seen.has(key)) return;
     seen.add(key);
@@ -312,7 +381,9 @@ export function reconcileSecretBankAccounts(bankObj, secretList) {
       validUntil: old && old.uid === sa.uid ? (old.validUntil || "") : "",
       expired: old && old.uid === sa.uid ? Boolean(old.expired) : false,
       fromSecret: true,
-      pendingSecret: false
+      pendingSecret: false,
+      cashflow: old ? old.cashflow : null,
+      monthlyTotals: old && old.monthlyTotals ? old.monthlyTotals : {}
     }));
   });
 
@@ -498,4 +569,84 @@ export async function fetchAllBankBalances(bankObj = null) {
     ? (okLabels.length ? `Actualizado: ${okLabels.join(", ")}. Error en ${errs.join(" · ")}` : errs.join(" · "))
     : (okLabels.length > 1 ? `Saldos actualizados (${okLabels.join(", ")}).` : "Saldo bancario actualizado.");
   return { ok: okLabels.length > 0 && !errs.length, anyOk: okLabels.length > 0, expired: anyExpired, bank, msg };
+}
+
+export function applyBankCashflowResponse(bankObj, uid, payload, now = new Date()) {
+  const bank = normalizeBank(bankObj);
+  const acc = uid ? bank.accounts.find((a) => a.uid === uid) : bank.accounts[0];
+  if (!acc || !payload || typeof payload !== "object") return bank;
+
+  rolloverBankCashflow(acc, now);
+  if (payload.current && YM_RE.test(String(payload.current.month || ""))) {
+    acc.cashflow = cleanCashflow({
+      ...payload.current,
+      recent: Array.isArray(payload.recent) ? payload.recent.slice(0, 5) : [],
+      updatedAt: payload.fetchedAt || Date.now()
+    });
+  }
+  if (payload.previous && YM_RE.test(String(payload.previous.month || ""))) {
+    const prevTot = cleanMonthlyTotal(payload.previous);
+    if (prevTot) acc.monthlyTotals[payload.previous.month] = prevTot;
+  }
+  rolloverBankCashflow(acc, now);
+  saveBank(bank);
+  return bank;
+}
+
+export function needsAutoCashflowRefresh(b, maxAgeMs = 6 * 60 * 60 * 1000) {
+  if (!isBankReady()) return false;
+  const checking = accountsByCategory(b, "checking");
+  if (!checking.length) return false;
+  const now = Date.now();
+  const ym = currentYm();
+  return checking.some((a) => !a.expired && a.uid && (!a.cashflow || a.cashflow.month !== ym || !a.cashflow.updatedAt || (now - a.cashflow.updatedAt) > maxAgeMs));
+}
+
+export async function fetchBankCashflow(bankObj = null, targetUid = "") {
+  let bank = normalizeBank(bankObj || loadBank());
+  const base = getWorkerUrl();
+  if (!base || !getWorkerKey()) {
+    return { ok: false, bank, msg: "Configura la URL y la clave personal del Worker." };
+  }
+  const acc = targetUid
+    ? bank.accounts.find((a) => a.uid === targetUid)
+    : accountsByCategory(bank, "checking")[0];
+  if (!acc || !acc.uid) {
+    return { ok: false, bank, msg: "No hay ninguna cuenta corriente vinculada." };
+  }
+
+  try {
+    const r = await fetch(`${base}/bank/cashflow`, {
+      method: "GET",
+      headers: workerHeaders({ "X-Bank-Account": acc.uid })
+    });
+    const j = await r.json().catch(() => null);
+    if (!r.ok || !j) {
+      if (j && j.expired) {
+        acc.expired = true;
+        saveBank(bank);
+      }
+      return { ok: false, bank, expired: Boolean(j && j.expired), msg: (j && j.error) || `Error HTTP ${r.status}` };
+    }
+    bank = applyBankCashflowResponse(bank, acc.uid, j);
+    return { ok: true, bank, msg: `Ingresos y gastos de ${acc.label} actualizados.` };
+  } catch (e) {
+    return { ok: false, bank, msg: `No se pudieron leer los movimientos de ${acc.label}.` };
+  }
+}
+
+export async function fetchCheckingCashflows(bankObj = null) {
+  let bank = normalizeBank(bankObj || loadBank());
+  const checking = accountsByCategory(bank, "checking").filter((a) => a.uid && !a.expired);
+  if (!checking.length) return { ok: false, anyOk: false, bank, msg: "" };
+
+  let anyOk = false;
+  const errs = [];
+  for (let i = 0; i < checking.length; i++) {
+    const res = await fetchBankCashflow(bank, checking[i].uid);
+    bank = res.bank;
+    if (res.ok) anyOk = true;
+    else errs.push(`${checking[i].label}: ${res.msg}`);
+  }
+  return { ok: anyOk && !errs.length, anyOk, bank, msg: errs.join(" · ") };
 }

@@ -12,10 +12,10 @@ import {
   setWorkerKey, setWorkerUrl, syncIbkrFlex, testWorkerConnection
 } from "./ibkr.js";
 import {
-  bankBalanceByCategory, fetchAllBankBalances, fetchBankBalance, fetchSpanishBanks,
-  handleBankCallbackIfPresent, hasBankAccounts, loadBank, needsAutoBankRefresh,
-  removeBankAccount, setBankAccountCategory, startBankAuth,
-  syncSecretBankAccounts, upsertBankAccount
+  bankBalanceByCategory, fetchAllBankBalances, fetchBankBalance, fetchCheckingCashflows,
+  fetchSpanishBanks, handleBankCallbackIfPresent, hasBankAccounts, loadBank,
+  needsAutoBankRefresh, needsAutoCashflowRefresh, removeBankAccount,
+  setBankAccountCategory, startBankAuth, syncSecretBankAccounts, upsertBankAccount
 } from "./bank.js";
 import { buildXlsx, csvDiv, csvOps, csvTrf, saveFile } from "./export.js";
 import {
@@ -514,7 +514,7 @@ async function runRefreshEverything() {
   ctx.bankMsg = "";
   if (isIbkrConfigured()) await runIbkrSync(false);
   if (compute(state).assets.length) await runQuotes(false);
-  if (hasBankAccounts(ctx.bank)) await runBankRefresh(false);
+  if (hasBankAccounts(ctx.bank)) await runBankRefresh(false, true);
 }
 
 async function runTestWorker() {
@@ -569,19 +569,26 @@ function syncRemunSnapshot() {
   }
 }
 
-async function runBankRefresh(silent = false) {
+async function runBankRefresh(silent = false, includeCashflow = false) {
   if (ctx.bankBusy) return;
   ctx.bankBusy = true;
   if (!silent) { ctx.bankMsg = ""; render(); }
   const res = await fetchAllBankBalances(ctx.bank);
-  ctx.bankBusy = false;
   ctx.bank = res.bank;
   syncRemunSnapshot();
+  let cfErr = "";
+  if (includeCashflow) {
+    const cf = await fetchCheckingCashflows(ctx.bank);
+    ctx.bank = cf.bank;
+    if (!cf.ok && cf.msg) cfErr = cf.msg;
+  }
+  ctx.bankBusy = false;
+  const fullMsg = [res.msg, cfErr].filter(Boolean).join(" ");
   if (!silent) {
-    ctx.bankMsg = res.ok ? "" : res.msg;
+    ctx.bankMsg = (res.ok && !cfErr) ? "" : fullMsg;
     render();
-    showToast(res.msg, !res.ok);
-  } else if (res.anyOk || res.expired) {
+    showToast(fullMsg || "Banco actualizado.", !res.ok || Boolean(cfErr));
+  } else if (res.anyOk || res.expired || includeCashflow) {
     render();
   }
 }
@@ -622,7 +629,11 @@ async function initBankAndAutoRefresh() {
       if (nextKey !== prevKey) render();
     }
     if (needsAutoBankRefresh(ctx.bank)) {
-      await runBankRefresh(true);
+      await runBankRefresh(true, needsAutoCashflowRefresh(ctx.bank));
+    } else if (needsAutoCashflowRefresh(ctx.bank)) {
+      const cf = await fetchCheckingCashflows(ctx.bank);
+      ctx.bank = cf.bank;
+      if (cf.anyOk) render();
     }
   }
 }
@@ -719,7 +730,8 @@ document.addEventListener("click", (e) => {
     const cc = t.dataset.country || "ES";
     if (aspsp) runBankConnect(aspsp, cc);
     else { tab = "mas"; render(); runBankSearch(); }
-  } else if (a === "bank-refresh") runBankRefresh(false);
+  } else if (a === "bank-refresh") runBankRefresh(false, false);
+  else if (a === "bank-refresh-full") runBankRefresh(false, true);
   else if (a === "bank-pick-acc") {
     const meta = ctx.bankPendingMeta || {};
     ctx.bank = upsertBankAccount(ctx.bank, {
