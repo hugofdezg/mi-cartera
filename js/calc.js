@@ -1,6 +1,6 @@
 // Motor de cálculos financieros: compras/ventas (coste medio), retiradas, dividendos, XIRR y proyecciones
 
-import { DAY_MS, cmpDate, sum, toTime, todayStr } from "./format.js";
+import { DAY_MS, DATE_RE, cmpDate, pad2, sum, toTime, todayStr } from "./format.js";
 
 const EPS = 1e-9;
 
@@ -338,11 +338,50 @@ export function isEmptyState(state) {
   return !(state.ops && state.ops.length) && !(state.transfers && state.transfers.length) && !(state.dividends && state.dividends.length);
 }
 
-// Cálculo de intereses devengados (diarios, acumulados del mes, mes completo y proyección 12 m) para cuenta remunerada
-export function computeRemun(balance, ratePct, taxPct = 19, now = new Date()) {
+export function recordRemunSnapshot(state, balance, dateStr = todayStr()) {
+  const b = Number(balance);
+  if (!isFinite(b) || b < 0 || !DATE_RE.test(dateStr)) return false;
+  if (!Array.isArray(state.remunHistory)) state.remunHistory = [];
+  const val = +b.toFixed(2);
+  const idx = state.remunHistory.findIndex((h) => h.date === dateStr);
+  if (idx >= 0) {
+    if (Math.abs(state.remunHistory[idx].balance - val) < 0.005) return false;
+    state.remunHistory[idx] = { date: dateStr, balance: val, u: Date.now() };
+  } else {
+    state.remunHistory.push({ date: dateStr, balance: val, u: Date.now() });
+    state.remunHistory.sort((a, b2) => (a.date < b2.date ? -1 : a.date > b2.date ? 1 : 0));
+  }
+  return true;
+}
+
+// Cálculo exacto día a día de intereses devengados (soporta fecha de inicio y cambios/retiradas de saldo en el mes)
+export function computeRemun(balance, rateOrCfg, taxPctOrHist = 19, maybeNowOrHist = null, maybeNow = null) {
+  let ratePct = 2.5;
+  let taxPct = 19;
+  let startDate = "";
+  let history = [];
+  let now = new Date();
+
+  if (rateOrCfg && typeof rateOrCfg === "object") {
+    ratePct = Number(rateOrCfg.rate) || 0;
+    taxPct = rateOrCfg.taxPct !== undefined ? Number(rateOrCfg.taxPct) : 19;
+    startDate = DATE_RE.test(String(rateOrCfg.startDate || "")) ? String(rateOrCfg.startDate) : "";
+    history = Array.isArray(taxPctOrHist) ? taxPctOrHist : [];
+    now = maybeNowOrHist instanceof Date ? maybeNowOrHist : new Date();
+  } else {
+    ratePct = Number(rateOrCfg) || 0;
+    taxPct = Number(taxPctOrHist) || 0;
+    if (Array.isArray(maybeNowOrHist)) {
+      history = maybeNowOrHist;
+      now = maybeNow instanceof Date ? maybeNow : new Date();
+    } else if (maybeNowOrHist instanceof Date) {
+      now = maybeNowOrHist;
+    }
+  }
+
   const P = Math.max(0, Number(balance) || 0);
-  const tin = Math.max(0, Number(ratePct) || 0) / 100;
-  const tax = Math.min(50, Math.max(0, Number(taxPct) || 0)) / 100;
+  const tin = Math.max(0, ratePct) / 100;
+  const tax = Math.min(50, Math.max(0, taxPct)) / 100;
   const netMult = 1 - tax;
 
   const year = now.getFullYear();
@@ -353,18 +392,60 @@ export function computeRemun(balance, ratePct, taxPct = 19, now = new Date()) {
   const dayOfMonth = Math.min(daysInMonth, Math.max(1, now.getDate()));
   const daysLeft = Math.max(0, daysInMonth - dayOfMonth);
 
-  const dailyGross = (P * tin) / daysInYear;
+  const monthPrefix = `${year}-${pad2(month + 1)}-`;
+  const today = `${monthPrefix}${pad2(dayOfMonth)}`;
+  const effectiveStart = startDate || `${monthPrefix}01`;
+
+  // Construir línea temporal de saldos (historial guardado + saldo vivo de hoy)
+  const snapMap = {};
+  history.forEach((h) => {
+    if (h && DATE_RE.test(h.date) && isFinite(Number(h.balance)) && Number(h.balance) >= 0) {
+      snapMap[h.date] = Number(h.balance);
+    }
+  });
+  snapMap[today] = P;
+  const snapDates = Object.keys(snapMap).sort();
+
+  const balanceOn = (ds) => {
+    if (ds < effectiveStart) return 0;
+    let found = null;
+    for (let i = 0; i < snapDates.length; i++) {
+      if (snapDates[i] <= ds) found = snapMap[snapDates[i]];
+      else break;
+    }
+    return found !== null ? found : P;
+  };
+
+  let accruedMonthGross = 0;
+  let accruedMonthNet = 0;
+  let activeDays = 0;
+  const dailyLog = [];
+
+  for (let d = 1; d <= dayOfMonth; d++) {
+    const ds = `${monthPrefix}${pad2(d)}`;
+    if (ds < effectiveStart) continue;
+    const dayBal = balanceOn(ds);
+    const dg = (dayBal * tin) / daysInYear;
+    const dn = dg * netMult;
+    accruedMonthGross += dg;
+    accruedMonthNet += dn;
+    if (dayBal > 0) activeDays++;
+    dailyLog.push({ date: ds, balance: dayBal, gross: dg, net: dn });
+  }
+
+  const todayActive = today >= effectiveStart;
+  const dailyGross = todayActive ? (P * tin) / daysInYear : 0;
   const dailyNet = dailyGross * netMult;
 
-  const accruedMonthGross = dailyGross * dayOfMonth;
-  const accruedMonthNet = dailyNet * dayOfMonth;
-  const fullMonthGross = dailyGross * daysInMonth;
-  const fullMonthNet = dailyNet * daysInMonth;
+  const fullMonthGross = accruedMonthGross + daysLeft * dailyGross;
+  const fullMonthNet = accruedMonthNet + daysLeft * dailyNet;
+
+  const totalActiveMonthDays = dailyLog.length + daysLeft;
+  const monthProgress = totalActiveMonthDays > 0 ? dailyLog.length / totalActiveMonthDays : 0;
 
   const annualSimpleGross = P * tin;
   const annualSimpleNet = annualSimpleGross * netMult;
 
-  // Capitalización mensual con abono el día 1 (retención IRPF en cada abono mensual)
   const monthlyRateGross = tin / 12;
   const monthlyRateNet = monthlyRateGross * netMult;
   const taeGross = Math.pow(1 + monthlyRateGross, 12) - 1;
@@ -385,11 +466,14 @@ export function computeRemun(balance, ratePct, taxPct = 19, now = new Date()) {
     balance: P,
     ratePct: tin * 100,
     taxPct: tax * 100,
+    startDate: effectiveStart,
     daysInYear,
     daysInMonth,
     dayOfMonth,
+    activeDays,
+    totalActiveMonthDays,
     daysLeft,
-    monthProgress: dayOfMonth / daysInMonth,
+    monthProgress,
     dailyGross,
     dailyNet,
     accruedMonthGross,
@@ -402,6 +486,7 @@ export function computeRemun(balance, ratePct, taxPct = 19, now = new Date()) {
     endBalance12m: cur,
     taeGross,
     taeNet,
+    dailyLog,
     months12
   };
 }

@@ -3,7 +3,7 @@
 import { DATE_RE, clampNum } from "./format.js";
 
 export const LS_KEY = "mi-cartera.v1";
-export const APP_VERSION = "25";
+export const APP_VERSION = "26";
 
 export function blank() {
   return {
@@ -18,8 +18,9 @@ export function blank() {
     goal: null,
     proj: { contrib: 150, ret: 5, years: 4, fee: 1.25 },
     projU: 0,
-    remun: { rate: 2.0, taxPct: 19 },
+    remun: { rate: 2.5, taxPct: 19, startDate: "" },
     remunU: 0,
+    remunHistory: [],
     symbols: {},
     symbolsU: {},
     history: [],
@@ -156,10 +157,19 @@ export function cleanProj(p) {
 
 export function cleanRemun(r) {
   const src = r && typeof r === "object" ? r : {};
+  const sd = DATE_RE.test(String(src.startDate || "")) ? String(src.startDate) : "";
   return {
-    rate: clampNum(src.rate, 2.0, 0, 25),
-    taxPct: clampNum(src.taxPct, 19, 0, 50)
+    rate: clampNum(src.rate, 2.5, 0, 25),
+    taxPct: clampNum(src.taxPct, 19, 0, 50),
+    startDate: sd
   };
+}
+
+export function cleanRemunHistoryEntry(h) {
+  if (!h || !DATE_RE.test(String(h.date))) return null;
+  const balance = Number(h.balance);
+  if (!isFinite(balance) || balance < 0) return null;
+  return { date: String(h.date), balance, u: Number(h.u) || 0 };
 }
 
 export function cleanGoal(g) {
@@ -186,6 +196,11 @@ export function normalize(s) {
   b.projU = Number(s.projU) || 0;
   b.remun = cleanRemun(s.remun);
   b.remunU = Number(s.remunU) || 0;
+  const rHist = {};
+  (Array.isArray(s.remunHistory) ? s.remunHistory : []).map(cleanRemunHistoryEntry).filter(Boolean).forEach((h) => {
+    if (!rHist[h.date] || h.u >= rHist[h.date].u) rHist[h.date] = h;
+  });
+  b.remunHistory = Object.keys(rHist).sort().map((d) => rHist[d]);
   b.symbols = cleanSymbols(s.symbols);
   b.symbolsU = numMap(s.symbolsU);
 

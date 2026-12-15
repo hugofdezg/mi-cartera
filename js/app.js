@@ -2,7 +2,7 @@
 
 import { esc, eur, fmtDate, qtyF, round, todayStr, uid } from "./format.js";
 import { blank, createDemoSeed, loadState, normalize, saveState } from "./state.js";
-import { compute, isEmptyState, recordSnapshot } from "./calc.js";
+import { compute, isEmptyState, recordRemunSnapshot, recordSnapshot } from "./calc.js";
 import { clearChartRegistry, handleChartPointer } from "./charts.js";
 import { exportData, mergeState } from "./sync.js";
 import { fetchLiveQuotes, needsAutoQuoteRefresh, setApiKey, setManualPrice } from "./quotes.js";
@@ -562,6 +562,13 @@ async function runBankConnect(aspspName, country = "ES") {
   }
 }
 
+function syncRemunSnapshot() {
+  const bal = bankBalanceByCategory(ctx.bank, "savings");
+  if (bal !== null && recordRemunSnapshot(state, bal)) {
+    persist(false);
+  }
+}
+
 async function runBankRefresh(silent = false) {
   if (ctx.bankBusy) return;
   ctx.bankBusy = true;
@@ -569,6 +576,7 @@ async function runBankRefresh(silent = false) {
   const res = await fetchAllBankBalances(ctx.bank);
   ctx.bankBusy = false;
   ctx.bank = res.bank;
+  syncRemunSnapshot();
   if (!silent) {
     ctx.bankMsg = res.ok ? "" : res.msg;
     render();
@@ -689,8 +697,20 @@ document.addEventListener("click", (e) => {
   else if (a === "test-worker") runTestWorker();
   else if (a === "bank-cat") {
     ctx.bank = setBankAccountCategory(ctx.bank, t.dataset.uid || "", t.dataset.label || "", t.dataset.cat);
+    syncRemunSnapshot();
     render();
     showToast(t.dataset.cat === "savings" ? "Movida a Cuenta remunerada." : "Movida a Banco.");
+  } else if (a === "remun-snap-save") {
+    const dt = val("remun-snap-date");
+    const bal = num("remun-snap-bal");
+    if (!dt || !isFinite(bal) || bal < 0) {
+      showToast("Indica una fecha y un saldo válido (≥ 0).", true);
+      return;
+    }
+    recordRemunSnapshot(state, bal, dt);
+    persist(false);
+    render();
+    showToast(`Saldo del ${fmtDate(dt)} guardado (${eur.format(bal)}).`);
   }
   else if (a === "bank-search") runBankSearch();
   else if (a === "bank-connect") runBankConnect(t.dataset.aspsp, t.dataset.country || ctx.bankCountry || "ES");
@@ -788,7 +808,7 @@ document.addEventListener("input", (e) => {
   }
 
   const rk = e.target.dataset && e.target.dataset.remun;
-  if (rk) {
+  if (rk && rk !== "startDate") {
     const raw = e.target.value;
     if (raw === "") return;
     let rv = parseFloat(String(raw).replace(",", "."));
@@ -805,6 +825,14 @@ document.addEventListener("input", (e) => {
 
 document.addEventListener("change", (e) => {
   const id = e.target.id;
+  if (e.target.dataset && e.target.dataset.remun === "startDate") {
+    state.remun.startDate = e.target.value || "";
+    state.remunU = Date.now();
+    persist(false);
+    const box = document.getElementById("remunout");
+    if (box) box.innerHTML = remunOutHtml(state, bankBalanceByCategory(ctx.bank, "savings"));
+    return;
+  }
   if (id === "sync-file") {
     if (e.target.files[0]) syncFromFile(e.target.files[0]);
     e.target.value = "";
@@ -917,6 +945,7 @@ appEl.addEventListener("pointermove", handleChartPointer);
 appEl.addEventListener("pointerdown", handleChartPointer);
 appEl.addEventListener("pointerleave", handleChartPointer, true);
 
+syncRemunSnapshot();
 render();
 initBankAndAutoRefresh();
 

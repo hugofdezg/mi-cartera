@@ -159,7 +159,7 @@ export function viewResumen(state, c, ctx) {
   const invTotal = c.total;
   const totalBanks = (bankBal || 0) + (remunBal || 0);
   const netWorth = invTotal + totalBanks;
-  const remunInfo = computeRemun(remunBal || 0, state.remun.rate, state.remun.taxPct);
+  const remunInfo = computeRemun(remunBal || 0, state.remun, state.remunHistory);
 
   let chips = "";
   if (!isEmptyState(state)) {
@@ -664,17 +664,18 @@ export function viewBanco(c, ctx) {
 // ---------- 4. CUENTA REMUNERADA (Saldo + Intereses diarios/mensuales devengados) ----------
 
 export function remunOutHtml(state, remunBal) {
-  const r = computeRemun(remunBal || 0, state.remun.rate, state.remun.taxPct);
-  if (!(r.balance > 0)) {
+  const r = computeRemun(remunBal || 0, state.remun, state.remunHistory);
+  if (!(r.balance > 0) && !r.dailyLog.length) {
     return '<div class="empty">Cuando tu cuenta remunerada tenga saldo disponible verás aquí los intereses diarios y mensuales devengados.</div>';
   }
 
   const monthName = new Date().toLocaleDateString("es-ES", { month: "long" });
   const taxNote = r.taxPct > 0 ? `neto (tras ${pctLabel(r.taxPct)} IRPF)` : "sin retención";
+  const activeLbl = `${r.dailyLog.length} ${r.dailyLog.length === 1 ? "día" : "días"}`;
 
   let h = '<div class="mgrid">' +
-    metric("Interés diario (neto)", `+${eurP.format(r.dailyNet)}`, `bruto +${eurP.format(r.dailyGross)}/día`, "pos") +
-    metric(`Devengado en ${monthName}`, `+${eur.format(r.accruedMonthNet)}`, `día ${r.dayOfMonth}/${r.daysInMonth} · bruto +${eur.format(r.accruedMonthGross)}`, "pos") +
+    metric("Interés de hoy (neto)", `+${eurP.format(r.dailyNet)}`, `bruto +${eurP.format(r.dailyGross)} · saldo hoy`, "pos") +
+    metric(`Devengado en ${monthName}`, `+${eur.format(r.accruedMonthNet)}`, `${activeLbl} · bruto +${eur.format(r.accruedMonthGross)}`, "pos") +
     metric("Estimado mes completo", `+${eur.format(r.fullMonthNet)}`, `bruto +${eur.format(r.fullMonthGross)}`, "pos") +
     metric("Estimado 12 meses", `+${eur.format(r.annualCompoundNet)}`, `TAE neta ${pctF.format(r.taeNet)}`, "pos") +
     "</div>";
@@ -687,21 +688,34 @@ export function remunOutHtml(state, remunBal) {
       `<span style="color:var(--muted)">de +${eur.format(r.fullMonthNet)}</span>` +
     `</div>` +
     `<div class="bar" role="img" aria-label="Progreso del mes"><i style="width:${r.monthProgress * 100}%;background:var(--orange)"></i></div>` +
-    `<div class="note" style="margin-top:0">Día ${r.dayOfMonth} de ${r.daysInMonth} (${pctPlain.format(r.monthProgress)} del mes · ${r.daysLeft === 0 ? "último día del mes" : `faltan ${r.daysLeft} ${r.daysLeft === 1 ? "día" : "días"}`}).</div>`
+    `<div class="note" style="margin-top:0">${activeLbl} de ${r.totalActiveMonthDays} días activos en ${monthName} (${r.daysLeft === 0 ? "último día del mes" : `faltan ${r.daysLeft} ${r.daysLeft === 1 ? "día" : "días"}`}). Si retiras o ingresas dinero, el interés de hoy y del resto del mes se recalcula al instante manteniendo lo ya devengado.</div>`
   );
 
   // Detalle bruto vs neto
   h += panelSec(
     "Detalle de intereses",
     '<div class="ledger">' +
-      li("Interés diario", `<span class="pos">+${eurP.format(r.dailyNet)}</span>`, `bruto +${eurP.format(r.dailyGross)} · base ${r.daysInYear} días`) +
-      li(`Devengado hasta hoy (${r.dayOfMonth} d.)`, `<span class="pos">+${eur.format(r.accruedMonthNet)}</span>`, `bruto +${eur.format(r.accruedMonthGross)}`) +
-      li(`Mes completo (${r.daysInMonth} d.)`, `<span class="pos">+${eur.format(r.fullMonthNet)}</span>`, `bruto +${eur.format(r.fullMonthGross)}`) +
-      li("Anual simple", `<span class="pos">+${eur.format(r.annualSimpleNet)}</span>`, `bruto +${eur.format(r.annualSimpleGross)}`) +
+      li("Interés diario (saldo de hoy)", `<span class="pos">+${eurP.format(r.dailyNet)}</span>`, `bruto +${eurP.format(r.dailyGross)} · base ${r.daysInYear} días`) +
+      li(`Devengado real hasta hoy (${activeLbl})`, `<span class="pos">+${eur.format(r.accruedMonthNet)}</span>`, `bruto +${eur.format(r.accruedMonthGross)}`) +
+      li(`Estimado mes completo (${r.totalActiveMonthDays} d.)`, `<span class="pos">+${eur.format(r.fullMonthNet)}</span>`, `bruto +${eur.format(r.fullMonthGross)}`) +
+      li("Anual simple (al saldo actual)", `<span class="pos">+${eur.format(r.annualSimpleNet)}</span>`, `bruto +${eur.format(r.annualSimpleGross)}`) +
       li("Anual compuesto (abono mensual)", `<b class="pos">+${eur.format(r.annualCompoundNet)}</b>`, `TAE bruta ${pctF.format(r.taeGross)} · ${taxNote}`) +
-      li("Saldo estimado en 12 meses", `<b>${eur.format(r.endBalance12m)}</b>`, "sin aportaciones nuevas") +
-    '</div><div class="note">Cálculo estimado sobre el saldo actual (devengo diario y abono mensual día 1). Si ingresas o retiras dinero durante el mes, el banco calcula cada día sobre el saldo de ese día.</div>'
+      li("Saldo estimado en 12 meses", `<b>${eur.format(r.endBalance12m)}</b>`, "sin ingresos ni retiradas futuras") +
+    "</div>"
   );
+
+  // Historial diario real del mes + ajuste manual de un día concreto
+  const dRows = r.dailyLog.slice().reverse().map((d) =>
+    li(fmtDate(d.date), `<span class="pos">+${eurP.format(d.net)}</span>`, `saldo ${eur.format(d.balance)} · bruto +${eurP.format(d.gross)}`)
+  ).join("");
+  h += `<details class="acc-box"><summary>Historial diario de ${monthName} (${activeLbl})</summary>` +
+    '<p class="note" style="margin-top:8px">El saldo de cada día se guarda automáticamente al abrir la app. Si retiraste o ingresaste dinero un día que no la abriste, puedes fijar aquí el saldo de esa fecha:</p>' +
+    '<div class="two" style="margin-top:8px">' +
+      `<label class="f" style="margin-top:0">Fecha<input id="remun-snap-date" type="date" value="${todayStr()}"></label>` +
+      `<label class="f" style="margin-top:0">Saldo ese día (€)<input id="remun-snap-bal" type="number" inputmode="decimal" step="any" min="0" value="${r.balance}"></label>` +
+    '</div>' +
+    '<button class="btn ghost wide" data-act="remun-snap-save">Guardar saldo de esa fecha</button>' +
+    `<div class="ledger" style="margin-top:10px">${dRows}</div></details>`;
 
   // Tabla mes a mes a 12 meses (plegable)
   const mRows = r.months12.map((m) =>
@@ -727,7 +741,7 @@ export function viewRemun(state, c, ctx) {
   }
 
   const share = netWorth > 0 && remunBal !== null ? pctPlain.format(Math.max(0, remunBal) / netWorth) : "0,0 %";
-  const r = computeRemun(remunBal || 0, state.remun.rate, state.remun.taxPct);
+  const r = computeRemun(remunBal || 0, state.remun, state.remunHistory);
 
   h += `<div class="panel hero" style="margin-top:0">` +
     `<div class="lbl">Saldo en cuenta remunerada</div>` +
@@ -743,11 +757,12 @@ export function viewRemun(state, c, ctx) {
   h += `<button class="btn wide" data-act="bank-refresh"${ctx.bankBusy ? " disabled" : ""}>${ctx.bankBusy ? "Actualizando saldo…" : "Actualizar saldo ahora"}</button>`;
   if (ctx.bankMsg) h += `<div class="note" style="font-size:13px;color:var(--ink)">${esc(ctx.bankMsg)}</div>`;
 
-  // Parámetros editables de TIN e IRPF
+  // Parámetros editables de TIN, IRPF y fecha de inicio
   h += '<section class="panel"><div class="pgrid">' +
     `<label class="f">Tipo anual TIN (%)<input type="number" inputmode="decimal" step="any" min="0" max="25" data-remun="rate" value="${state.remun.rate}" aria-label="Tipo anual TIN"></label>` +
     `<label class="f">Retención IRPF (%)<input type="number" inputmode="decimal" step="any" min="0" max="50" data-remun="taxPct" value="${state.remun.taxPct}" aria-label="Retención IRPF"></label>` +
-    "</div></section>";
+    `</div><label class="f">Fecha de inicio del saldo (opcional)<input type="date" data-remun="startDate" value="${esc(state.remun.startDate || "")}" aria-label="Fecha de inicio"></label>` +
+    '<div class="note">Si empezaste a mitad de mes (ej. 15/12/2026), pon aquí esa fecha para no contar días anteriores.</div></section>';
 
   h += `<div id="remunout">${remunOutHtml(state, remunBal)}</div>`;
 

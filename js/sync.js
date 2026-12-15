@@ -112,11 +112,21 @@ export function mergeState(state, rawInc) {
     res.upd++;
   }
 
-  // Parámetros de cuenta remunerada (TIN / IRPF)
+  // Parámetros de cuenta remunerada (TIN / IRPF / fecha de inicio)
   if ((inc.remunU || 0) > (state.remunU || 0)) {
     state.remun = inc.remun;
     state.remunU = inc.remunU;
     res.upd++;
+  }
+
+  // Historial diario de saldos de cuenta remunerada
+  if (inc.remunHistory && inc.remunHistory.length) {
+    const byDate = {};
+    (state.remunHistory || []).forEach((h) => { byDate[h.date] = h; });
+    inc.remunHistory.forEach((h) => {
+      if (!byDate[h.date] || h.u > byDate[h.date].u) byDate[h.date] = h;
+    });
+    state.remunHistory = Object.keys(byDate).sort().map((d) => byDate[d]);
   }
 
   // Instantáneas históricas de valoración

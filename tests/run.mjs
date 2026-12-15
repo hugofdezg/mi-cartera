@@ -1,7 +1,7 @@
 // Suite de tests unitarios sin dependencias (compatible con Node.js, JavaScriptCore `jsc -m` y navegador)
 
 import { blank, createDemoSeed, normalize } from "../js/state.js";
-import { compute, computeRemun, computeXirr, projSeries, recordSnapshot } from "../js/calc.js";
+import { compute, computeRemun, computeXirr, projSeries, recordRemunSnapshot, recordSnapshot } from "../js/calc.js";
 import { mergeState } from "../js/sync.js";
 import { normalizeYahooSymbol, setManualPrice } from "../js/quotes.js";
 import { applyIbkrData, inferYahooSymbol, parseIbkrFlexXml } from "../js/ibkr.js";
@@ -442,6 +442,26 @@ test("applyIbkrData evita y limpia transferencias manuales duplicadas por liquid
   assert(s.transfers.length === 2, "debe quedar 1 transferencia de 150 y 1 de 200 (0 duplicados)");
   assert(s.transfers.filter((t) => t.amount === 150).length === 1, "duplicado existente de 150 limpiado");
   assert(s.transfers.filter((t) => t.amount === 200).length === 1, "duplicado nuevo de 200 prevenido");
+});
+
+// 23. Cuenta remunerada: fecha de inicio a mitad de mes + retirada de efectivo en un día concreto
+test("computeRemun contabiliza fecha de inicio y retiradas de saldo día a día", () => {
+  const s = blank();
+  s.remun = { rate: 2.5, taxPct: 19, startDate: "2026-12-15" };
+  recordRemunSnapshot(s, 1600, "2026-12-15");
+  recordRemunSnapshot(s, 1100, "2026-12-20"); // retirada de 500 € el día 20
+
+  // Simular día 22 de diciembre con saldo actual 1100 €:
+  // días 15..19 (5 días) a 1600 € + días 20..22 (3 días) a 1100 €; días 23..31 (9 días) estimados a 1100 €
+  const r = computeRemun(1100, s.remun, s.remunHistory, new Date(2026, 11, 22));
+  assert(r.dailyLog.length === 8, "solo 8 días activos del 15 al 22");
+  assert(r.totalActiveMonthDays === 17, "17 días activos en diciembre (del 15 al 31)");
+  const expDailyTodayGross = (1100 * 0.025) / 365;
+  const expAccruedGross = (5 * 1600 + 3 * 1100) * 0.025 / 365;
+  const expFullGross = expAccruedGross + 9 * expDailyTodayGross;
+  assertNear(r.dailyGross, expDailyTodayGross, 1e-9, "interés diario refleja la retirada (1100 €)");
+  assertNear(r.accruedMonthGross, expAccruedGross, 1e-9, "devengado real respeta 1600 € días 15-19 y 1100 € días 20-22");
+  assertNear(r.fullMonthGross, expFullGross, 1e-9, "mes completo = devengado real + 9 días restantes a 1100 €");
 });
 
 out(`\nResultado: ${passed} pasados, ${failed} fallidos.`);
