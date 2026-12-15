@@ -5,6 +5,7 @@ import { compute, computeXirr, projSeries, recordSnapshot } from "../js/calc.js"
 import { mergeState } from "../js/sync.js";
 import { normalizeYahooSymbol, setManualPrice } from "../js/quotes.js";
 import { applyIbkrData, inferYahooSymbol, parseIbkrFlexXml } from "../js/ibkr.js";
+import { bankConsentDaysLeft, blankBank, generateCsrfState, validateCallbackState } from "../js/bank.js";
 import { csvDiv, csvOps, csvTrf } from "../js/export.js";
 
 let passed = 0;
@@ -330,6 +331,22 @@ test("normalizeYahooSymbol e inferYahooSymbol manejan bolsas europeas y EE. UU."
   assert(inferYahooSymbol("CSPX", "AEB", "") === "CSPX.AS", "Ámsterdam -> .AS");
   assert(inferYahooSymbol("VWCE", "IBIS2", "") === "VWCE.DE", "Xetra -> .DE");
   assert(inferYahooSymbol("MSFT", "NASDAQ", "") === "MSFT", "NASDAQ sin sufijo");
+});
+
+// 17. Seguridad bancaria PSD2: CSRF state y caducidad de consentimiento
+test("bank.js valida estado CSRF, caducidad de 15 min y días restantes PSD2", () => {
+  const st = generateCsrfState();
+  assert(st.length === 40 && /^[0-9a-f]+$/.test(st), "CSRF state hexadecimal de 40 caracteres");
+  const now = Date.now();
+  assert(validateCallbackState(st, { state: st, ts: now - 5000 }, now) === true, "estado válido aceptado");
+  assert(validateCallbackState("otro", { state: st, ts: now - 5000 }, now) === false, "estado distinto rechazado");
+  assert(validateCallbackState(st, { state: st, ts: now - 20 * 60 * 1000 }, now) === false, "estado caducado (>15m) rechazado");
+  assert(validateCallbackState(st, null, now) === false, "sin estado guardado rechazado");
+
+  const b = blankBank();
+  b.validUntil = new Date(now + 45 * 86400 * 1000).toISOString();
+  const days = bankConsentDaysLeft(b, now);
+  assert(days === 45, "calcula 45 días restantes de permiso PSD2");
 });
 
 out(`\nResultado: ${passed} pasados, ${failed} fallidos.`);

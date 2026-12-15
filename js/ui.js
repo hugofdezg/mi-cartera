@@ -11,6 +11,7 @@ import {
   getIbkrQueryId, getIbkrToken, getIbkrUseSecrets, getLastIbkrSync,
   getWorkerKey, getWorkerUrl, isAutoSyncEnabled, isIbkrConfigured
 } from "./ibkr.js";
+import { bankConsentDaysLeft, isBankConnected } from "./bank.js";
 import { APP_VERSION } from "./state.js";
 
 function metric(k, v, sub = "", c = "", wide = false) {
@@ -116,6 +117,37 @@ function quoteBlock(ctx) {
     (statusMsg ? `<div class="note" style="font-size:13px;color:var(--ink)">${esc(statusMsg)}</div>` : lastIbkr);
 }
 
+function bankSummaryPanel(c, ctx) {
+  const b = ctx.bank;
+  if (!b || (!isBankConnected(b) && b.balance === null)) return "";
+  const days = bankConsentDaysLeft(b);
+  const hasBal = typeof b.balance === "number" && isFinite(b.balance);
+  const totalWealth = hasBal ? c.total + b.balance : null;
+
+  let h = `<div class="sec-h" style="padding:0 0 6px"><b>${esc(b.accountLabel || "Cuenta bancaria")}</b>` +
+    `<button class="linkbtn" data-act="bank-refresh"${ctx.bankBusy ? " disabled" : ""}>${ctx.bankBusy ? "Actualizando…" : "Actualizar saldo"}</button></div>`;
+
+  h += '<div class="ledger">';
+  h += li("Saldo disponible", hasBal ? `<b>${eur.format(b.balance)}</b>` : "Sin consultar", b.updatedAt ? `actualizado ${fmtShortTs(b.updatedAt)}` : "");
+  if (totalWealth !== null) {
+    h += li("Patrimonio total (Cartera + Banco)", `<b class="pos">${eur.format(totalWealth)}</b>`, `cartera ${eur.format(c.total)} + banco ${eur.format(b.balance)}`);
+  }
+  if (days !== null && !b.expired) {
+    h += li("Permiso PSD2 (solo saldo)", days > 14 ? `válido ${days} días` : `<span class="neg">caduca en ${Math.max(0, days)} días</span>`);
+  }
+  h += "</div>";
+
+  if (b.expired || (days !== null && days <= 14)) {
+    h += `<div class="warn-box">${b.expired ? "El permiso bancario PSD2 ha caducado." : `Tu permiso PSD2 caduca en ${Math.max(0, days)} días.`} ` +
+      '<button class="linkbtn" data-act="bank-reauth" style="color:var(--ink);text-decoration:underline;margin-left:4px">Renovar ahora</button></div>';
+  }
+  if (ctx.bankMsg) {
+    h += `<div class="note" style="font-size:13px;color:var(--ink)">${esc(ctx.bankMsg)}</div>`;
+  }
+  h += '<div class="note">El saldo bancario se muestra aparte y no altera la rentabilidad (P&amp;L ni TIR) de tus inversiones.</div>';
+  return panelSec("Cuenta bancaria (PSD2)", h);
+}
+
 export function viewResumen(state, c, ctx) {
   if (isEmptyState(state)) {
     const hasIbkr = isIbkrConfigured();
@@ -215,6 +247,7 @@ export function viewResumen(state, c, ctx) {
   }
 
   h += '</div><div class="col">';
+  h += bankSummaryPanel(c, ctx);
   h += panelSec("Evolución de la cartera", evoChart(state, c));
   h += panelSec("Reparto de la cartera", allocChart(c, ctx.allocMode));
   h += goalPanel(state, c);
@@ -520,9 +553,66 @@ function autoConnectionSettings(state, c, ctx) {
   return h + "</section>";
 }
 
+function bankSettings(ctx) {
+  const b = ctx.bank;
+  const connected = isBankConnected(b);
+  const days = bankConsentDaysLeft(b);
+  const readyWorker = Boolean(getWorkerUrl() && getWorkerKey());
+
+  let h = '<section class="panel"><h3 style="font-size:15px">Cuenta bancaria (imagin / PSD2 solo saldo)</h3>' +
+    '<p class="note" style="font-size:13px">Usa Open Banking europeo regulado (Enable Banking). Solo solicita permiso de <b>lectura de saldo</b> (sin movimientos, sin pagos y sin guardar tu IBAN). Exige <code>WORKER_SECRET</code> activo en Cloudflare.</p>';
+
+  if (!readyWorker) {
+    h += '<div class="note" style="color:var(--orange)">Configura arriba la URL del Worker y tu clave personal (WORKER_SECRET) antes de conectar tu banco.</div>';
+    return h + "</section>";
+  }
+
+  // Selector de cuentas si el banco devolvió más de una tras autorizar
+  if (ctx.bankPendingAccounts && ctx.bankPendingAccounts.length) {
+    h += '<div class="note" style="color:var(--ink);font-size:13px;margin-top:10px"><b>Elige qué cuenta quieres mostrar:</b></div>';
+    ctx.bankPendingAccounts.forEach((acc) => {
+      h += `<button class="btn ghost wide" data-act="bank-pick-acc" data-uid="${esc(acc.uid)}" data-label="${esc(acc.label)}" data-ccy="${esc(acc.currency)}">${esc(acc.label)} (${esc(acc.currency)})</button>`;
+    });
+  }
+
+  if (connected) {
+    const balTxt = typeof b.balance === "number" && isFinite(b.balance) ? eur.format(b.balance) : "Sin consultar";
+    h += '<div class="ledger" style="margin-top:8px">' +
+      li("Cuenta vinculada", esc(b.accountLabel || b.aspspName || "Cuenta bancaria")) +
+      li("Último saldo", balTxt, b.updatedAt ? fmtShortTs(b.updatedAt) : "") +
+      (days !== null ? li("Permiso PSD2", b.expired ? '<span class="neg">Caducado</span>' : `${Math.max(0, days)} días restantes`) : "") +
+      "</div>";
+    h += '<div class="row">' +
+      `<button class="btn" data-act="bank-refresh"${ctx.bankBusy ? " disabled" : ""}>${ctx.bankBusy ? "Actualizando…" : "Actualizar saldo"}</button>` +
+      `<button class="btn ghost" data-act="bank-reauth"${ctx.bankBusy ? " disabled" : ""}>Renovar PSD2</button>` +
+      "</div>";
+    if (b.accountUid && !b.useAccountSecret) {
+      h += '<details class="acc-box" style="background:var(--bg)"><summary>UID opaco (opcional para Secret EB_ACCOUNT_ID)</summary>' +
+        `<p class="note" style="word-break:break-all;font-family:var(--mono)">${esc(b.accountUid)}</p>` +
+        '<p class="note">Si quieres, puedes guardar este UID en Cloudflare como Secret <code>EB_ACCOUNT_ID</code> para que ni siquiera quede en el navegador.</p></details>';
+    }
+    h += '<button class="btn danger wide" data-act="bank-disconnect">Desconectar cuenta bancaria</button>';
+  } else {
+    h += `<label class="f">Buscar banco español (ej. imagin o CaixaBank)<input id="bank-search" autocomplete="off" value="${esc(ctx.bankQuery || "imagin")}" placeholder="imagin"></label>` +
+      `<button class="btn ghost wide" data-act="bank-search"${ctx.bankBusy ? " disabled" : ""}>${ctx.bankBusy ? "Buscando…" : "Buscar banco en Enable Banking"}</button>`;
+    if (ctx.bankAspsps && ctx.bankAspsps.length) {
+      h += '<div class="note" style="color:var(--ink);margin-top:10px">Pulsa tu banco para autorizar solo lectura de saldo en su app oficial:</div>';
+      ctx.bankAspsps.forEach((a) => {
+        h += `<button class="btn wide" data-act="bank-connect" data-aspsp="${esc(a.name)}">Conectar con ${esc(a.name)}</button>`;
+      });
+    }
+  }
+
+  if (ctx.bankMsg) {
+    h += `<div class="note" style="font-size:13px;color:var(--ink)">${esc(ctx.bankMsg)}</div>`;
+  }
+  return h + "</section>";
+}
+
 export function viewMas(state, c, ctx) {
   let h = '<div class="sec-h" style="margin-top:6px"><h2>Más</h2></div>';
   h += autoConnectionSettings(state, c, ctx);
+  h += bankSettings(ctx);
 
   h += '<section class="panel"><h3 style="font-size:15px">Sincronizar móvil y ordenador (archivo JSON)</h3>' +
     '<p class="note" style="font-size:13px">Copia de seguridad y sincronización por archivo en iCloud Drive. Primero trae los cambios del archivo y después guarda el archivo actualizado: nada se pierde.</p>' +

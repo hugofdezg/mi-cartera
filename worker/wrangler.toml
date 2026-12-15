@@ -3,10 +3,13 @@ main = "worker.js"
 compatibility_date = "2026-01-01"
 
 [vars]
-# Sustituye por tu dominio real de GitHub Pages (separados por coma si usas pruebas locales)
-ALLOWED_ORIGINS = "https://TU-USUARIO.github.io,http://localhost:8000"
+# Sustituye por tu dominio real de GitHub Pages (sin usar * si activas el banco)
+ALLOWED_ORIGINS = "https://hugofdezg.github.io,http://localhost:8000"
 
-# Secretos recomendados (configurar con `wrangler secret put` o desde el panel de Cloudflare):
-# - WORKER_SECRET    (opcional: contraseña personal que exige tu Worker)
-# - IBKR_FLEX_TOKEN  (opcional: guarda aquí tu Flex Token cifrado para no guardarlo en el navegador)
-# - IBKR_QUERY_ID    (opcional: guarda aquí tu Flex Query ID)
+# Secretos recomendados (configurar como Secret en Cloudflare Dashboard):
+# - WORKER_SECRET    (OBLIGATORIO para las rutas /bank/*: contraseña personal de tu Worker)
+# - IBKR_FLEX_TOKEN  (IBKR Flex Token de solo lectura)
+# - IBKR_QUERY_ID    (IBKR Flex Query ID)
+# - EB_APP_ID        (Application ID de Enable Banking PSD2)
+# - EB_PRIVATE_KEY   (Clave privada RSA .pem de Enable Banking)
+# - EB_ACCOUNT_ID    (opcional: UID de tu cuenta bancaria para no guardarlo ni siquiera en el navegador)

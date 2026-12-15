@@ -1,18 +1,23 @@
 // Cloudflare Worker para Mi cartera:
-// 1) GET  /health                   -> Comprueba estado del Worker y configuración
-// 2) GET  /quotes?symbols=SPYL.DE   -> Precios intradía y variación diaria vía Yahoo Finance (con conversión a EUR)
-// 3) POST /ibkr-flex                -> Descarga informe XML de solo lectura vía IBKR Flex Web Service v3
+// 1) GET  /health                    -> Comprueba estado del Worker y secretos disponibles
+// 2) GET  /quotes?symbols=SPYL.DE    -> Precios intradía y variación diaria vía Yahoo Finance (con conversión a EUR)
+// 3) POST /ibkr-flex                 -> Descarga informe XML de solo lectura vía IBKR Flex Web Service v3
+// 4) GET  /bank/aspsps?country=ES    -> Lista bancos PSD2 disponibles en Enable Banking (ej. imagin / CaixaBank)
+// 5) POST /bank/auth                 -> Inicia consentimiento PSD2 de SOLO SALDO (balances: true, transactions: false)
+// 6) POST /bank/session              -> Intercambia el código OAuth/PSD2 y devuelve solo UID y cuenta enmascarada
+// 7) GET  /bank/balance              -> Consulta únicamente el saldo actual (sin IBAN, sin nombre, sin movimientos)
 //
 // Seguridad:
 // - Restringe CORS a ALLOWED_ORIGINS (tu dominio de GitHub Pages).
-// - Opcionalmente exige cabecera X-Worker-Key si defines el secreto WORKER_SECRET.
-// - Soporta guardar IBKR_FLEX_TOKEN e IBKR_QUERY_ID como Secrets cifrados en Cloudflare
-//   para que tus credenciales ni siquiera tengan que vivir en el navegador.
-// - No almacena datos ni escribe logs con información financiera o tokens.
+// - Las rutas /bank/* operan en modo FAIL-CLOSED: exigen obligatoriamente ALLOWED_ORIGINS y WORKER_SECRET.
+// - Firma JWT RS256 al vuelo con Web Crypto (crypto.subtle) usando tu clave privada cifrada en Cloudflare Secrets.
+// - No almacena datos ni escribe logs con información financiera, IBANs o tokens.
 
 const FLEX_SEND_URL = "https://ndcdyn.interactivebrokers.com/AccountManagement/FlexWebService/SendRequest";
 const FLEX_FALLBACK_GET_URL = "https://gdcdyn.interactivebrokers.com/Universal/servlet/FlexStatementService.GetStatement";
+const EB_API = "https://api.enablebanking.com";
 const SYMBOL_RE = /^[A-Z0-9.\-^=]{1,30}$/;
+const UUID_RE = /^[A-Za-z0-9_-]{8,128}$/;
 const YAHOO_UA = "Mozilla/5.0 (compatible; MiCarteraWorker/1.0)";
 
 function parseAllowedOrigins(env) {
@@ -20,24 +25,30 @@ function parseAllowedOrigins(env) {
   return raw.split(",").map((s) => s.trim()).filter(Boolean);
 }
 
-function corsHeaders(request, env) {
+function corsHeaders(request, env, strictOrigin = false) {
   const origin = request.headers.get("Origin") || "";
   const allowed = parseAllowedOrigins(env);
   let allowOrigin = "";
   if (!allowed.length) {
-    // Si aún no se configuró ALLOWED_ORIGINS, permitir temporalmente el origen que llama
+    allowOrigin = strictOrigin ? "" : (origin || "*");
+  } else if (!strictOrigin && allowed.includes("*")) {
     allowOrigin = origin || "*";
-  } else if (allowed.includes("*") || (origin && allowed.includes(origin))) {
-    allowOrigin = origin || "*";
+  } else if (origin && allowed.includes(origin) && !allowed.includes("*")) {
+    allowOrigin = origin;
+  } else if (origin && allowed.includes(origin)) {
+    allowOrigin = origin;
   }
   const h = {
     "Access-Control-Allow-Methods": "GET, POST, OPTIONS",
-    "Access-Control-Allow-Headers": "Content-Type, X-Worker-Key",
+    "Access-Control-Allow-Headers": "Content-Type, X-Worker-Key, X-Bank-Account",
     "Access-Control-Max-Age": "86400",
     "Vary": "Origin"
   };
   if (allowOrigin) h["Access-Control-Allow-Origin"] = allowOrigin;
-  return { headers: h, originAllowed: !allowed.length || !origin || Boolean(allowOrigin) };
+  const originAllowed = strictOrigin
+    ? Boolean(allowed.length && !allowed.includes("*") && origin && allowed.includes(origin))
+    : (!allowed.length || !origin || Boolean(allowOrigin));
+  return { headers: h, originAllowed };
 }
 
 function jsonResp(data, status, extraHeaders = {}) {
@@ -51,17 +62,23 @@ function jsonResp(data, status, extraHeaders = {}) {
   });
 }
 
-function checkSecret(request, env) {
-  const secret = env && env.WORKER_SECRET ? String(env.WORKER_SECRET).trim() : "";
-  if (!secret) return true;
-  const given = request.headers.get("X-Worker-Key") || "";
-  if (given.length !== secret.length) return false;
+function constantTimeEq(a, b) {
+  if (typeof a !== "string" || typeof b !== "string" || a.length !== b.length) return false;
   let diff = 0;
-  for (let i = 0; i < secret.length; i++) {
-    diff |= secret.charCodeAt(i) ^ given.charCodeAt(i);
+  for (let i = 0; i < a.length; i++) {
+    diff |= a.charCodeAt(i) ^ b.charCodeAt(i);
   }
   return diff === 0;
 }
+
+function checkSecret(request, env, requireConfigured = false) {
+  const secret = env && env.WORKER_SECRET ? String(env.WORKER_SECRET).trim() : "";
+  if (!secret) return !requireConfigured;
+  const given = request.headers.get("X-Worker-Key") || "";
+  return constantTimeEq(secret, given);
+}
+
+// ---------- Yahoo Finance (/quotes) ----------
 
 async function fetchYahooChart(symbol) {
   const url = `https://query1.finance.yahoo.com/v8/finance/chart/${encodeURIComponent(symbol)}?interval=1d&range=5d`;
@@ -75,13 +92,21 @@ async function fetchYahooChart(symbol) {
   const meta = res && res.meta;
   if (!meta) throw new Error("sin datos");
 
-  const price = Number(meta.regularMarketPrice);
+  let price = Number(meta.regularMarketPrice);
   if (!(price > 0) || !isFinite(price)) throw new Error("precio no disponible");
 
-  const prev = Number(meta.chartPreviousClose || meta.previousClose);
+  // Manejar peniques británicos (GBp / GBX) dividiendo por 100
+  const rawCcy = String(meta.currency || "EUR");
+  let currency = rawCcy.toUpperCase();
+  if (rawCcy === "GBp" || currency === "GBX") {
+    price = price / 100;
+    currency = "GBP";
+  }
+
+  let prev = Number(meta.chartPreviousClose || meta.previousClose);
+  if ((rawCcy === "GBp" || rawCcy.toUpperCase() === "GBX") && prev > 0) prev = prev / 100;
   const changePct = prev > 0 && isFinite(prev) ? (price - prev) / prev : null;
   const marketTime = Number(meta.regularMarketTime) ? Number(meta.regularMarketTime) * 1000 : Date.now();
-  const currency = String(meta.currency || "EUR").toUpperCase();
 
   return {
     symbol,
@@ -97,7 +122,6 @@ async function getFxRateToEur(currency, cache) {
   if (!currency || currency === "EUR") return 1;
   if (cache[currency]) return cache[currency];
   try {
-    // Yahoo cotiza EURUSD=X como USD por 1 EUR -> 1 USD en EUR es 1 / rate
     const pair = await fetchYahooChart(`EUR${currency}=X`);
     if (pair.price > 0) {
       cache[currency] = 1 / pair.price;
@@ -153,6 +177,8 @@ async function handleQuotes(url, corsH) {
   });
 }
 
+// ---------- IBKR Flex Web Service v3 (/ibkr-flex) ----------
+
 function xmlTag(xml, tag) {
   const re = new RegExp(`<${tag}[^>]*>([^<]+)</${tag}>`, "i");
   const m = xml.match(re);
@@ -165,9 +191,7 @@ function sleep(ms) {
 
 async function handleIbkrFlex(request, env, corsH) {
   let body = {};
-  try {
-    body = await request.json();
-  } catch (e) {}
+  try { body = await request.json(); } catch (e) {}
 
   const token = String((env && env.IBKR_FLEX_TOKEN) || (body && body.token) || "").trim();
   const queryId = String((env && env.IBKR_QUERY_ID) || (body && body.queryId) || "").trim();
@@ -179,15 +203,13 @@ async function handleIbkrFlex(request, env, corsH) {
     return jsonResp({ error: "Formato inválido de Flex Token o Query ID." }, 400, corsH);
   }
 
-  // Paso 1: Solicitar generación del informe Flex v3
   const sendUrl = `${FLEX_SEND_URL}?t=${encodeURIComponent(token)}&q=${encodeURIComponent(queryId)}&v=3`;
   const r1 = await fetch(sendUrl, { headers: { "User-Agent": YAHOO_UA } });
   if (!r1.ok) {
     return jsonResp({ error: `IBKR SendRequest devolvió HTTP ${r1.status}` }, 502, corsH);
   }
   const xml1 = await r1.text();
-  const status1 = xmlTag(xml1, "Status");
-  if (status1 !== "Success") {
+  if (xmlTag(xml1, "Status") !== "Success") {
     const code = xmlTag(xml1, "ErrorCode");
     const msg = xmlTag(xml1, "ErrorMessage") || "IBKR rechazó la solicitud Flex.";
     return jsonResp({ error: `${msg}${code ? ` (código ${code})` : ""}` }, 400, corsH);
@@ -195,15 +217,11 @@ async function handleIbkrFlex(request, env, corsH) {
 
   const refCode = xmlTag(xml1, "ReferenceCode");
   let getBase = xmlTag(xml1, "Url") || FLEX_FALLBACK_GET_URL;
-  // Seguridad SSRF: aceptar únicamente dominios oficiales de Interactive Brokers
   if (!/^https:\/\/[a-z0-9.-]*interactivebrokers\.com\//i.test(getBase)) {
     getBase = FLEX_FALLBACK_GET_URL;
   }
-  if (!refCode) {
-    return jsonResp({ error: "IBKR no devolvió ReferenceCode." }, 502, corsH);
-  }
+  if (!refCode) return jsonResp({ error: "IBKR no devolvió ReferenceCode." }, 502, corsH);
 
-  // Paso 2: Descargar el XML generado (con reintentos breves si IBKR sigue preparándolo)
   const getUrl = `${getBase}?q=${encodeURIComponent(refCode)}&t=${encodeURIComponent(token)}&v=3`;
   for (let attempt = 0; attempt < 5; attempt++) {
     await sleep(attempt === 0 ? 1400 : 2000);
@@ -221,7 +239,6 @@ async function handleIbkrFlex(request, env, corsH) {
       });
     }
     const errCode = xmlTag(xml2, "ErrorCode");
-    // 1019 = Statement generation in progress -> reintentar
     if (errCode !== "1019") {
       const errMsg = xmlTag(xml2, "ErrorMessage") || "No se pudo descargar el informe de IBKR.";
       return jsonResp({ error: `${errMsg}${errCode ? ` (código ${errCode})` : ""}` }, 502, corsH);
@@ -231,9 +248,264 @@ async function handleIbkrFlex(request, env, corsH) {
   return jsonResp({ error: "IBKR tardó demasiado en generar el informe. Inténtalo de nuevo en unos segundos." }, 504, corsH);
 }
 
+// ---------- Enable Banking PSD2 (/bank/*) - Solo lectura de saldo ----------
+
+function b64Url(input) {
+  const bytes = typeof input === "string" ? new TextEncoder().encode(input) : input;
+  let bin = "";
+  for (let i = 0; i < bytes.byteLength; i++) bin += String.fromCharCode(bytes[i]);
+  return btoa(bin).replace(/=/g, "").replace(/\+/g, "-").replace(/\//g, "_");
+}
+
+function derLen(len) {
+  if (len < 128) return [len];
+  const bytes = [];
+  let n = len;
+  while (n > 0) { bytes.unshift(n & 0xff); n >>= 8; }
+  return [0x80 | bytes.length, ...bytes];
+}
+
+// Convierte una clave privada PKCS#1 (BEGIN RSA PRIVATE KEY) a PKCS#8 para Web Crypto
+function wrapPkcs1InPkcs8(pkcs1Bytes) {
+  const version = [0x02, 0x01, 0x00];
+  // AlgorithmIdentifier: SEQUENCE { OID rsaEncryption (1.2.840.113549.1.1.1), NULL }
+  const algId = [0x30, 0x0d, 0x06, 0x09, 0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01, 0x01, 0x05, 0x00];
+  const octHeader = [0x04, ...derLen(pkcs1Bytes.length)];
+  const innerLen = version.length + algId.length + octHeader.length + pkcs1Bytes.length;
+  const seqHeader = [0x30, ...derLen(innerLen)];
+  const out = new Uint8Array(seqHeader.length + innerLen);
+  let off = 0;
+  out.set(seqHeader, off); off += seqHeader.length;
+  out.set(version, off); off += version.length;
+  out.set(algId, off); off += algId.length;
+  out.set(octHeader, off); off += octHeader.length;
+  out.set(pkcs1Bytes, off);
+  return out;
+}
+
+async function importEbPrivateKey(rawPem) {
+  const pem = String(rawPem || "").replace(/\\n/g, "\n").trim();
+  const isPkcs1 = pem.includes("BEGIN RSA PRIVATE KEY");
+  const cleanB64 = pem
+    .replace(/-----BEGIN [A-Z ]+-----/g, "")
+    .replace(/-----END [A-Z ]+-----/g, "")
+    .replace(/\s+/g, "");
+  const binStr = atob(cleanB64);
+  const rawBytes = new Uint8Array(binStr.length);
+  for (let i = 0; i < binStr.length; i++) rawBytes[i] = binStr.charCodeAt(i);
+  const pkcs8Bytes = isPkcs1 ? wrapPkcs1InPkcs8(rawBytes) : rawBytes;
+
+  return crypto.subtle.importKey(
+    "pkcs8",
+    pkcs8Bytes.buffer,
+    { name: "RSASSA-PKCS1-v1_5", hash: "SHA-256" },
+    false,
+    ["sign"]
+  );
+}
+
+async function createEbJwt(env) {
+  const appId = String(env.EB_APP_ID || "").trim();
+  const privKeyPem = String(env.EB_PRIVATE_KEY || "").trim();
+  if (!appId || !privKeyPem) {
+    throw new Error("Faltan EB_APP_ID o EB_PRIVATE_KEY en los Secrets de Cloudflare.");
+  }
+  const now = Math.floor(Date.now() / 1000);
+  const header = b64Url(JSON.stringify({ alg: "RS256", typ: "JWT", kid: appId }));
+  const payload = b64Url(JSON.stringify({
+    iss: "enablebanking.com",
+    aud: "api.enablebanking.com",
+    iat: now,
+    exp: now + 300 // Token de vida muy corta (5 minutos)
+  }));
+  const signingInput = `${header}.${payload}`;
+  const key = await importEbPrivateKey(privKeyPem);
+  const sig = await crypto.subtle.sign("RSASSA-PKCS1-v1_5", key, new TextEncoder().encode(signingInput));
+  return `${signingInput}.${b64Url(new Uint8Array(sig))}`;
+}
+
+async function ebFetch(env, path, options = {}, psuHeaders = {}) {
+  const jwt = await createEbJwt(env);
+  const r = await fetch(`${EB_API}${path}`, {
+    ...options,
+    headers: {
+      "Authorization": `Bearer ${jwt}`,
+      "Content-Type": "application/json",
+      "Accept": "application/json",
+      ...psuHeaders,
+      ...(options.headers || {})
+    }
+  });
+  let data = null;
+  try { data = await r.json(); } catch (e) {}
+  return { ok: r.ok, status: r.status, data };
+}
+
+function maskIban(iban) {
+  const s = String(iban || "").replace(/\s+/g, "");
+  if (s.length < 4) return "";
+  return `••••${s.slice(-4)}`;
+}
+
+function pickBestBalance(balances) {
+  if (!Array.isArray(balances) || !balances.length) return null;
+  // Prioridad ISO 20022: saldo disponible intermedio/cierre > esperado > contable cierre > cualquiera
+  const priority = ["ITAV", "CLAV", "XPCD", "CLBD", "ITBD", "PRCD"];
+  for (let i = 0; i < priority.length; i++) {
+    const found = balances.find((b) => b && b.balance_type === priority[i] && b.balance_amount);
+    if (found) return found;
+  }
+  return balances.find((b) => b && b.balance_amount) || null;
+}
+
+async function handleBankAspsps(url, env, corsH) {
+  const country = String(url.searchParams.get("country") || "ES").toUpperCase().replace(/[^A-Z]/g, "").slice(0, 2) || "ES";
+  const q = String(url.searchParams.get("q") || "").trim().toLowerCase();
+  const res = await ebFetch(env, `/aspsps?country=${encodeURIComponent(country)}`);
+  if (!res.ok) {
+    const msg = (res.data && (res.data.message || res.data.error)) || `Enable Banking HTTP ${res.status}`;
+    return jsonResp({ error: msg }, res.status >= 400 && res.status < 600 ? res.status : 502, corsH);
+  }
+  const list = (res.data && Array.isArray(res.data.aspsps) ? res.data.aspsps : [])
+    .filter((a) => !q || String(a.name || "").toLowerCase().includes(q))
+    .map((a) => ({
+      name: a.name,
+      country: a.country,
+      maxConsentSeconds: Number(a.maximum_consent_validity) || 90 * 86400
+    }))
+    .slice(0, 40);
+  return jsonResp({ aspsps: list }, 200, corsH);
+}
+
+async function handleBankAuth(request, env, corsH) {
+  let body = {};
+  try { body = await request.json(); } catch (e) {}
+
+  const aspspName = String(body.aspspName || "").trim();
+  const country = String(body.country || "ES").toUpperCase().replace(/[^A-Z]/g, "").slice(0, 2) || "ES";
+  const redirectUrl = String(body.redirectUrl || "").trim();
+  const state = String(body.state || "").trim();
+
+  if (!aspspName || !redirectUrl || !state || state.length < 16 || state.length > 128) {
+    return jsonResp({ error: "Parámetros de autorización bancaria incompletos." }, 400, corsH);
+  }
+
+  // Verificar que redirectUrl pertenece a uno de nuestros ALLOWED_ORIGINS (evita open redirect)
+  const allowed = parseAllowedOrigins(env);
+  let redirectOrigin = "";
+  try { redirectOrigin = new URL(redirectUrl).origin; } catch (e) {}
+  if (!redirectOrigin || !allowed.includes(redirectOrigin)) {
+    return jsonResp({ error: "URL de retorno no autorizada." }, 403, corsH);
+  }
+
+  // Consultar la validez máxima permitida por el banco (ej. 90 o 180 días)
+  let maxSec = 90 * 86400;
+  try {
+    const aspspsRes = await ebFetch(env, `/aspsps?country=${encodeURIComponent(country)}`);
+    const match = aspspsRes.ok && aspspsRes.data && Array.isArray(aspspsRes.data.aspsps)
+      ? aspspsRes.data.aspsps.find((a) => a.name === aspspName)
+      : null;
+    if (match && Number(match.maximum_consent_validity) > 0) {
+      maxSec = Math.min(Number(match.maximum_consent_validity), 180 * 86400);
+    }
+  } catch (e) {}
+
+  // Restar 5 min de margen para no superar el límite estricto del banco
+  const validUntil = new Date(Date.now() + Math.max(86400, maxSec - 300) * 1000).toISOString();
+
+  // PRINCIPIO DE MÍNIMO PRIVILEGIO: solo balances, NUNCA transactions
+  const payload = {
+    access: {
+      balances: true,
+      transactions: false,
+      valid_until: validUntil
+    },
+    aspsp: { name: aspspName, country },
+    psu_type: "personal",
+    redirect_url: redirectUrl,
+    state
+  };
+
+  const res = await ebFetch(env, "/auth", { method: "POST", body: JSON.stringify(payload) });
+  if (!res.ok || !res.data || !res.data.url) {
+    const msg = (res.data && (res.data.message || res.data.error)) || `Enable Banking rechazó /auth (HTTP ${res.status})`;
+    return jsonResp({ error: msg }, res.status >= 400 && res.status < 600 ? res.status : 502, corsH);
+  }
+  return jsonResp({ url: res.data.url, validUntil }, 200, corsH);
+}
+
+async function handleBankSession(request, env, corsH) {
+  let body = {};
+  try { body = await request.json(); } catch (e) {}
+  const code = String(body.code || "").trim();
+  if (!code || code.length > 1024) {
+    return jsonResp({ error: "Falta el código de autorización bancaria." }, 400, corsH);
+  }
+
+  const res = await ebFetch(env, "/sessions", { method: "POST", body: JSON.stringify({ code }) });
+  if (!res.ok || !res.data) {
+    const msg = (res.data && (res.data.message || res.data.error)) || `Enable Banking rechazó /sessions (HTTP ${res.status})`;
+    return jsonResp({ error: msg }, res.status >= 400 && res.status < 600 ? res.status : 502, corsH);
+  }
+
+  // Devolver SOLO identificadores opacos y últimos 4 dígitos (NUNCA IBAN completo ni titular)
+  const accounts = (Array.isArray(res.data.accounts) ? res.data.accounts : []).map((a) => ({
+    uid: a.uid,
+    label: [a.product || a.name || "Cuenta bancaria", maskIban(a.account_id && a.account_id.iban)].filter(Boolean).join(" "),
+    currency: a.currency || "EUR"
+  }));
+  const validUntil = (res.data.access && res.data.access.valid_until) || "";
+
+  return jsonResp({ accounts, validUntil }, 200, corsH);
+}
+
+async function handleBankBalance(request, env, corsH) {
+  const uid = String((env && env.EB_ACCOUNT_ID) || request.headers.get("X-Bank-Account") || "").trim();
+  if (!uid || !UUID_RE.test(uid)) {
+    return jsonResp({ error: "No hay cuenta bancaria conectada." }, 400, corsH);
+  }
+
+  // Reenviar IP del usuario (PSU) cuando la petición es activa para respetar límites PSD2
+  const psuHeaders = {};
+  const ip = request.headers.get("CF-Connecting-IP");
+  const ua = request.headers.get("User-Agent");
+  if (ip) psuHeaders["PSU-IP-Address"] = ip;
+  if (ua) psuHeaders["PSU-User-Agent"] = ua.slice(0, 200);
+
+  const res = await ebFetch(env, `/accounts/${encodeURIComponent(uid)}/balances`, { method: "GET" }, psuHeaders);
+  if (!res.ok) {
+    const expired = res.status === 401 || res.status === 403;
+    const msg = expired
+      ? "El permiso PSD2 ha caducado o fue revocado. Vuelve a autorizar en Más → Cuenta bancaria."
+      : ((res.data && (res.data.message || res.data.error)) || `Error al leer saldo (HTTP ${res.status})`);
+    return jsonResp({ error: msg, expired }, res.status >= 400 && res.status < 600 ? res.status : 502, corsH);
+  }
+
+  const picked = pickBestBalance(res.data && res.data.balances);
+  if (!picked || !picked.balance_amount) {
+    return jsonResp({ error: "El banco no devolvió ningún saldo disponible." }, 502, corsH);
+  }
+
+  const amount = Number(picked.balance_amount.amount);
+  const currency = String(picked.balance_amount.currency || "EUR").toUpperCase();
+  if (!isFinite(amount)) {
+    return jsonResp({ error: "Formato de saldo inválido." }, 502, corsH);
+  }
+
+  return jsonResp({
+    balance: amount,
+    currency,
+    balanceType: picked.balance_type || "",
+    referenceDate: picked.reference_date || "",
+    fetchedAt: Date.now()
+  }, 200, corsH);
+}
+
 export default {
   async fetch(request, env) {
-    const { headers: corsH, originAllowed } = corsHeaders(request, env);
+    const url = new URL(request.url);
+    const isBankRoute = url.pathname.startsWith("/bank/");
+    const { headers: corsH, originAllowed } = corsHeaders(request, env, isBankRoute);
 
     if (request.method === "OPTIONS") {
       return new Response(null, { status: originAllowed ? 204 : 403, headers: corsH });
@@ -242,17 +514,43 @@ export default {
       return jsonResp({ error: "Origen no autorizado." }, 403, corsH);
     }
 
-    const url = new URL(request.url);
-
     if (request.method === "GET" && url.pathname === "/health") {
       return jsonResp({
         ok: true,
         requiresKey: Boolean(env && env.WORKER_SECRET),
-        hasIbkrSecrets: Boolean(env && env.IBKR_FLEX_TOKEN && env.IBKR_QUERY_ID)
+        hasIbkrSecrets: Boolean(env && env.IBKR_FLEX_TOKEN && env.IBKR_QUERY_ID),
+        hasBankSecrets: Boolean(env && env.EB_APP_ID && env.EB_PRIVATE_KEY && env.WORKER_SECRET),
+        hasBankAccountSecret: Boolean(env && env.EB_ACCOUNT_ID)
       }, 200, corsH);
     }
 
-    if (!checkSecret(request, env)) {
+    // Rutas bancarias: FAIL-CLOSED obligatorio (exige WORKER_SECRET configurado)
+    if (isBankRoute) {
+      if (!(env && env.WORKER_SECRET && String(env.WORKER_SECRET).trim())) {
+        return jsonResp({ error: "Por seguridad, configura WORKER_SECRET en Cloudflare antes de usar funciones bancarias." }, 503, corsH);
+      }
+      if (!checkSecret(request, env, true)) {
+        return jsonResp({ error: "Clave de acceso del Worker incorrecta." }, 401, corsH);
+      }
+      if (!(env.EB_APP_ID && env.EB_PRIVATE_KEY)) {
+        return jsonResp({ error: "Faltan EB_APP_ID y EB_PRIVATE_KEY en los Secrets de Cloudflare." }, 503, corsH);
+      }
+      if (request.method === "GET" && url.pathname === "/bank/aspsps") {
+        return handleBankAspsps(url, env, corsH);
+      }
+      if (request.method === "POST" && url.pathname === "/bank/auth") {
+        return handleBankAuth(request, env, corsH);
+      }
+      if (request.method === "POST" && url.pathname === "/bank/session") {
+        return handleBankSession(request, env, corsH);
+      }
+      if (request.method === "GET" && url.pathname === "/bank/balance") {
+        return handleBankBalance(request, env, corsH);
+      }
+      return jsonResp({ error: "Ruta bancaria no encontrada." }, 404, corsH);
+    }
+
+    if (!checkSecret(request, env, false)) {
       return jsonResp({ error: "Clave de acceso del Worker incorrecta." }, 401, corsH);
     }
 

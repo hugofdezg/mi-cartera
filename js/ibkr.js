@@ -83,10 +83,19 @@ export async function testWorkerConnection() {
     const j = await r.json();
     if (!j || !j.ok) return { ok: false, msg: "Respuesta inesperada del Worker." };
     if (j.hasIbkrSecrets) setIbkrUseSecrets(true);
-    const extra = j.hasIbkrSecrets
-      ? " Credenciales IBKR detectadas como secretos cifrados en Cloudflare."
-      : "";
-    return { ok: true, hasIbkrSecrets: Boolean(j.hasIbkrSecrets), requiresKey: Boolean(j.requiresKey), msg: `Conexión correcta.${extra}` };
+    const notes = [];
+    if (j.hasIbkrSecrets) notes.push("IBKR en Secrets");
+    if (j.hasBankSecrets) notes.push("Enable Banking (PSD2) listo");
+    if (j.hasBankAccountSecret) notes.push("cuenta bancaria en Secrets");
+    const extra = notes.length ? ` Detectado: ${notes.join(", ")}.` : "";
+    return {
+      ok: true,
+      hasIbkrSecrets: Boolean(j.hasIbkrSecrets),
+      hasBankSecrets: Boolean(j.hasBankSecrets),
+      hasBankAccountSecret: Boolean(j.hasBankAccountSecret),
+      requiresKey: Boolean(j.requiresKey),
+      msg: `Conexión correcta.${extra}`
+    };
   } catch (e) {
     return { ok: false, msg: "No se pudo conectar con el Worker (revisa la URL y ALLOWED_ORIGINS)." };
   }

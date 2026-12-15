@@ -11,6 +11,10 @@ import {
   setAutoSyncEnabled, setIbkrQueryId, setIbkrToken, setIbkrUseSecrets,
   setWorkerKey, setWorkerUrl, syncIbkrFlex, testWorkerConnection
 } from "./ibkr.js";
+import {
+  clearBank, fetchBankBalance, fetchSpanishBanks, handleBankCallbackIfPresent,
+  loadBank, needsAutoBankRefresh, saveBank, startBankAuth
+} from "./bank.js";
 import { buildXlsx, csvDiv, csvOps, csvTrf, saveFile } from "./export.js";
 import { opsListHtml, projOut, trfListHtml, viewMas, viewOps, viewProy, viewResumen, viewTrf } from "./ui.js";
 
@@ -24,7 +28,13 @@ const ctx = {
   workerMsg: "",
   syncMsg: "",
   wipeArmed: false,
-  allocMode: "asset"
+  allocMode: "asset",
+  bank: loadBank(),
+  bankBusy: false,
+  bankMsg: "",
+  bankQuery: "imagin",
+  bankAspsps: [],
+  bankPendingAccounts: []
 };
 
 let fOps = { q: "", year: "", asset: "", kind: "", sort: "date-desc" };
@@ -491,22 +501,88 @@ async function runTestWorker() {
   render();
   const res = await testWorkerConnection();
   ctx.workerMsg = res.msg;
+  if (res.ok && res.hasBankAccountSecret) {
+    ctx.bank.useAccountSecret = true;
+    saveBank(ctx.bank);
+  }
   render();
   showToast(res.msg, !res.ok);
 }
 
-async function autoRefreshOnLoad() {
+async function runBankSearch() {
+  if (ctx.bankBusy) return;
+  const inp = document.getElementById("bank-search");
+  if (inp) ctx.bankQuery = inp.value.trim();
+  ctx.bankBusy = true;
+  ctx.bankMsg = "";
+  render();
+  const res = await fetchSpanishBanks(ctx.bankQuery || "imagin");
+  ctx.bankBusy = false;
+  ctx.bankAspsps = res.aspsps || [];
+  ctx.bankMsg = res.ok
+    ? (ctx.bankAspsps.length ? "" : "No se encontraron bancos con ese nombre. Prueba con «CaixaBank» o deja el campo vacío.")
+    : res.msg;
+  render();
+}
+
+async function runBankConnect(aspspName) {
+  if (ctx.bankBusy) return;
+  ctx.bankBusy = true;
+  ctx.bankMsg = "Iniciando autorización oficial PSD2…";
+  render();
+  const res = await startBankAuth(aspspName);
+  if (!res.ok) {
+    ctx.bankBusy = false;
+    ctx.bankMsg = res.msg;
+    render();
+    showToast(res.msg, true);
+  }
+}
+
+async function runBankRefresh(silent = false) {
+  if (ctx.bankBusy) return;
+  ctx.bankBusy = true;
+  if (!silent) { ctx.bankMsg = ""; render(); }
+  const res = await fetchBankBalance(ctx.bank);
+  ctx.bankBusy = false;
+  ctx.bank = res.bank;
+  if (!silent) {
+    ctx.bankMsg = res.ok ? "" : res.msg;
+    render();
+    showToast(res.msg, !res.ok);
+  } else if (res.ok || res.expired) {
+    render();
+  }
+}
+
+async function initBankAndAutoRefresh() {
+  // 1. Procesar retorno de autorización bancaria PSD2 si venimos de imagin / Enable Banking
+  const cb = await handleBankCallbackIfPresent();
+  if (cb) {
+    ctx.bank = cb.bank || loadBank();
+    ctx.bankPendingAccounts = cb.needsSelection ? (cb.accounts || []) : [];
+    ctx.bankMsg = cb.msg;
+    if (cb.needsSelection || !cb.ok) tab = "mas";
+    render();
+    showToast(cb.msg, !cb.ok);
+  }
+
   if (!getWorkerUrl() || !isAutoSyncEnabled()) return;
   if (typeof navigator !== "undefined" && navigator.onLine === false) return;
 
-  // 1. Si IBKR está configurado y han pasado > 15 min desde la última sincronización, sincronizar en segundo plano
+  // 2. Si IBKR está configurado y han pasado > 15 min, sincronizar en segundo plano
   if (isIbkrConfigured() && (Date.now() - getLastIbkrSync() > 15 * 60 * 1000)) {
     await runIbkrSync(true);
   }
 
-  // 2. Si los precios tienen > 5 min de antigüedad, actualizarlos automáticamente
+  // 3. Si los precios tienen > 5 min de antigüedad, actualizarlos automáticamente
   if (needsAutoQuoteRefresh(state, 5 * 60 * 1000)) {
     await runQuotes(true);
+  }
+
+  // 4. Si el banco está conectado y el saldo tiene > 6 h (respetando límite PSD2 4/día), refrescarlo
+  if (!cb && needsAutoBankRefresh(ctx.bank)) {
+    await runBankRefresh(true);
   }
 }
 
@@ -569,6 +645,27 @@ document.addEventListener("click", (e) => {
   else if (a === "sync-ibkr") runIbkrSync(false);
   else if (a === "sync-all") runFullRefresh();
   else if (a === "test-worker") runTestWorker();
+  else if (a === "bank-search") runBankSearch();
+  else if (a === "bank-connect") runBankConnect(t.dataset.aspsp);
+  else if (a === "bank-reauth") {
+    if (ctx.bank.aspspName) runBankConnect(ctx.bank.aspspName);
+    else { tab = "mas"; render(); runBankSearch(); }
+  } else if (a === "bank-refresh") runBankRefresh(false);
+  else if (a === "bank-pick-acc") {
+    ctx.bank.accountUid = t.dataset.uid || "";
+    ctx.bank.accountLabel = t.dataset.label || ctx.bank.aspspName || "Cuenta bancaria";
+    ctx.bank.currency = t.dataset.ccy || "EUR";
+    ctx.bank.useAccountSecret = false;
+    ctx.bankPendingAccounts = [];
+    saveBank(ctx.bank);
+    runBankRefresh(false);
+  } else if (a === "bank-disconnect") {
+    ctx.bank = clearBank();
+    ctx.bankPendingAccounts = [];
+    ctx.bankMsg = "Cuenta bancaria desconectada de este dispositivo.";
+    render();
+    showToast("Cuenta bancaria desconectada.");
+  }
   else if (a === "refresh-app") refreshApp();
   else if (a === "goal") openSheet("goal", state.goal && !state.goal.off ? "goal" : null);
   else if (a === "clear-filters") {
@@ -645,6 +742,10 @@ document.addEventListener("change", (e) => {
   }
   if (["fyear", "fasset", "fkind", "fsort"].includes(id)) {
     applyFilter();
+    return;
+  }
+  if (id === "bank-search") {
+    ctx.bankQuery = e.target.value.trim();
     return;
   }
   if (id === "worker-url") {
@@ -734,7 +835,7 @@ appEl.addEventListener("pointerdown", handleChartPointer);
 appEl.addEventListener("pointerleave", handleChartPointer, true);
 
 render();
-autoRefreshOnLoad();
+initBankAndAutoRefresh();
 
 if ("serviceWorker" in navigator) {
   window.addEventListener("load", () => {
