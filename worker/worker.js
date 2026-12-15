@@ -398,7 +398,7 @@ async function handleBankAuth(request, env, corsH) {
     return jsonResp({ error: "URL de retorno no autorizada." }, 403, corsH);
   }
 
-  // Consultar la validez máxima permitida por el banco (ej. 90 o 180 días)
+  // Consultar la validez máxima permitida por el banco (tope seguro 90 días para máxima compatibilidad Redsys/PSD2)
   let maxSec = 90 * 86400;
   try {
     const aspspsRes = await ebFetch(env, `/aspsps?country=${encodeURIComponent(country)}`);
@@ -406,18 +406,19 @@ async function handleBankAuth(request, env, corsH) {
       ? aspspsRes.data.aspsps.find((a) => a.name === aspspName)
       : null;
     if (match && Number(match.maximum_consent_validity) > 0) {
-      maxSec = Math.min(Number(match.maximum_consent_validity), 180 * 86400);
+      maxSec = Math.min(Number(match.maximum_consent_validity), 90 * 86400);
     }
   } catch (e) {}
 
   // Restar 5 min de margen para no superar el límite estricto del banco
   const validUntil = new Date(Date.now() + Math.max(86400, maxSec - 300) * 1000).toISOString();
 
-  // PRINCIPIO DE MÍNIMO PRIVILEGIO: solo balances, NUNCA transactions
+  // Alcance estándar PSD2 recurrente (Redsys/CaixaBank requiere ambos flags para conceder 90 días en lugar de 1 solo uso).
+  // Este Worker NO expone ni consulta /transactions: únicamente lee /balances.
   const payload = {
     access: {
       balances: true,
-      transactions: false,
+      transactions: true,
       valid_until: validUntil
     },
     aspsp: { name: aspspName, country },
@@ -448,10 +449,10 @@ async function handleBankSession(request, env, corsH) {
     return jsonResp({ error: msg }, res.status >= 400 && res.status < 600 ? res.status : 502, corsH);
   }
 
-  // Devolver SOLO identificadores opacos y últimos 4 dígitos (NUNCA IBAN completo ni titular)
+  // Devolver SOLO identificadores opacos y últimos 4 dígitos (NUNCA IBAN completo ni nombre del titular)
   const accounts = (Array.isArray(res.data.accounts) ? res.data.accounts : []).map((a) => ({
     uid: a.uid,
-    label: [a.product || a.name || "Cuenta bancaria", maskIban(a.account_id && a.account_id.iban)].filter(Boolean).join(" "),
+    label: [a.product || "Cuenta", maskIban(a.account_id && a.account_id.iban)].filter(Boolean).join(" "),
     currency: a.currency || "EUR"
   }));
   const validUntil = (res.data.access && res.data.access.valid_until) || "";
@@ -504,10 +505,12 @@ async function handleBankBalance(request, env, corsH) {
 
   const res = await ebFetch(env, `/accounts/${encodeURIComponent(uid)}/balances`, { method: "GET" }, psuHeaders);
   if (!res.ok) {
-    const expired = res.status === 401 || res.status === 403;
+    const ebDetail = res.data && (res.data.message || res.data.detail || res.data.error);
+    const ebCode = res.data && res.data.code ? ` [${res.data.code}]` : "";
+    const expired = res.status === 401 || (res.status === 403 && !/rate|limit|exceed/i.test(String(ebDetail || "")));
     const msg = expired
-      ? "El permiso PSD2 ha caducado o fue revocado. Vuelve a autorizar en Más → Cuentas bancarias."
-      : ((res.data && (res.data.message || res.data.error)) || `Error al leer saldo (HTTP ${res.status})`);
+      ? `Permiso PSD2 no válido o caducado${ebCode}${ebDetail ? `: ${ebDetail}` : ""}. Renueva en Más → Cuentas bancarias.`
+      : `${ebDetail || `Error al leer saldo (HTTP ${res.status})`}${ebCode}`;
     return jsonResp({ error: msg, expired }, res.status >= 400 && res.status < 600 ? res.status : 502, corsH);
   }
 
