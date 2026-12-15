@@ -8,7 +8,8 @@ import { applyIbkrData, inferYahooSymbol, parseIbkrFlexXml } from "../js/ibkr.js
 import {
   accountsByCategory, bankBalanceByCategory, bankConsentDaysLeft, blankBankAccount,
   formatEbAccountsSecret, generateCsrfState, inferBankCategory, normalizeBank,
-  setBankAccountCategory, totalBankBalance, upsertBankAccount, validateCallbackState
+  reconcileSecretBankAccounts, setBankAccountCategory, totalBankBalance,
+  upsertBankAccount, validateCallbackState
 } from "../js/bank.js";
 import { csvDiv, csvOps, csvTrf } from "../js/export.js";
 
@@ -401,6 +402,46 @@ test("bank.js clasifica automáticamente imagin en Banco y Trade Republic en Rem
 
   b = setBankAccountCategory(b, "u1", "imagin", "savings");
   assert(accountsByCategory(b, "savings").length === 2, "reclasificación manual funciona");
+});
+
+// 21. Limpieza automática de cuentas bancarias duplicadas frente a EB_ACCOUNTS
+test("reconcileSecretBankAccounts elimina cuentas locales viejas/duplicadas y conserva saldos", () => {
+  const dirty = normalizeBank({
+    accounts: [
+      { uid: "old-tr-uid", label: "CHECKING_ACCOUNT ••••6811", aspspName: "Trade Republic", balance: 1600 },
+      { uid: "new-tr-uid", label: "Trade Republic", aspspName: "Trade Republic", balance: 1600, fromSecret: true },
+      { uid: "new-im-uid", label: "Imagin", aspspName: "Imagin", balance: 156.26, fromSecret: true }
+    ]
+  });
+  const clean = reconcileSecretBankAccounts(dirty, [
+    { label: "Trade Republic", uid: "new-tr-uid" },
+    { label: "Imagin", uid: "new-im-uid" }
+  ]);
+  assert(clean.accounts.length === 2, "elimina el duplicado viejo CHECKING_ACCOUNT");
+  assertNear(totalBankBalance(clean), 1756.26, 1e-6, "conserva los saldos exactos sin sumar doble");
+});
+
+// 22. IBKR auto-limpia transferencias manuales duplicadas con margen SEPA (±3 días)
+test("applyIbkrData evita y limpia transferencias manuales duplicadas por liquidación SEPA (±3 días)", () => {
+  const s = normalize({
+    transfers: [
+      { id: "manual-1", kind: "deposit", platform: "IBKR", date: "2026-11-23", amount: 150, u: 1 },
+      { id: "ibkr-ct-999", kind: "deposit", platform: "IBKR", date: "2026-11-24", amount: 150, u: 2 }
+    ]
+  });
+  const parsed = parseIbkrFlexXml(`<FlexQueryResponse><FlexStatements><FlexStatement>
+    <CashTransactions>
+      <CashTransaction type="Deposits/Withdrawals" dateTime="20261124" amount="150" currency="EUR" fxRateToBase="1" transactionID="999" levelOfDetail="DETAIL" />
+      <CashTransaction type="Deposits/Withdrawals" dateTime="20261203" amount="200" currency="EUR" fxRateToBase="1" transactionID="1000" levelOfDetail="DETAIL" />
+    </CashTransactions>
+  </FlexStatement></FlexStatements></FlexQueryResponse>`);
+  // Añadir también una manual del 01/12 (2 días antes del 03/12) para verificar prevención
+  s.transfers.push({ id: "manual-2", kind: "deposit", platform: "IBKR", date: "2026-12-01", amount: 200, u: 1 });
+
+  applyIbkrData(s, parsed);
+  assert(s.transfers.length === 2, "debe quedar 1 transferencia de 150 y 1 de 200 (0 duplicados)");
+  assert(s.transfers.filter((t) => t.amount === 150).length === 1, "duplicado existente de 150 limpiado");
+  assert(s.transfers.filter((t) => t.amount === 200).length === 1, "duplicado nuevo de 200 prevenido");
 });
 
 out(`\nResultado: ${passed} pasados, ${failed} fallidos.`);

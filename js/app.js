@@ -606,11 +606,12 @@ async function initBankAndAutoRefresh() {
 
   // 4. Sincronizar lista de cuentas guardadas en Cloudflare (EB_ACCOUNTS) y refrescar saldos si tienen > 6 h
   if (!cb) {
-    const prevCount = (ctx.bank.accounts || []).length;
+    const prevKey = JSON.stringify((ctx.bank.accounts || []).map((a) => `${a.uid}|${a.label}`));
     const synced = await syncSecretBankAccounts(ctx.bank);
     if (synced.ok) {
       ctx.bank = synced.bank;
-      if (ctx.bank.accounts.length !== prevCount) render();
+      const nextKey = JSON.stringify((ctx.bank.accounts || []).map((a) => `${a.uid}|${a.label}`));
+      if (nextKey !== prevKey) render();
     }
     if (needsAutoBankRefresh(ctx.bank)) {
       await runBankRefresh(true);
@@ -708,7 +709,8 @@ document.addEventListener("click", (e) => {
       country: meta.country || ctx.bankCountry || "ES",
       currency: t.dataset.ccy || "EUR",
       validUntil: meta.validUntil || "",
-      expired: false
+      expired: false,
+      pendingSecret: true
     });
     ctx.bankPendingAccounts = [];
     ctx.bankPendingMeta = null;

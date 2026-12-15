@@ -25,7 +25,8 @@ export function blankBankAccount(overrides = {}) {
     updatedAt: 0,
     validUntil: "",
     expired: false,
-    fromSecret: false
+    fromSecret: false,
+    pendingSecret: false
   }, overrides);
 }
 
@@ -75,7 +76,8 @@ export function normalizeBank(raw) {
       updatedAt: Number(a.updatedAt) || 0,
       validUntil: String(a.validUntil || ""),
       expired: Boolean(a.expired),
-      fromSecret: Boolean(a.fromSecret)
+      fromSecret: Boolean(a.fromSecret),
+      pendingSecret: Boolean(a.pendingSecret)
     });
     const key = acc.uid || `secret:${acc.label}`;
     if (seen.has(key)) return;
@@ -281,6 +283,53 @@ export async function startBankAuth(aspspName, country = "ES") {
   }
 }
 
+export function reconcileSecretBankAccounts(bankObj, secretList) {
+  const prev = normalizeBank(bankObj);
+  if (!Array.isArray(secretList) || !secretList.length) return prev;
+
+  const secretUids = new Set(secretList.map((s) => s && s.uid).filter(Boolean));
+  const nextAccounts = [];
+
+  secretList.forEach((sa) => {
+    if (!sa || !sa.uid) return;
+    const label = sa.label || "Cuenta bancaria";
+    // Conservar saldo, validez y categoría locales si ya existía esa cuenta (por UID o por mismo nombre/banco)
+    const old = prev.accounts.find((x) => x.uid === sa.uid)
+      || prev.accounts.find((x) => !secretUids.has(x.uid) && (
+        (x.aspspName && x.aspspName.toLowerCase() === label.toLowerCase()) ||
+        (x.label && x.label.toLowerCase() === label.toLowerCase()) ||
+        (!x.uid && x.fromSecret)
+      ));
+    nextAccounts.push(blankBankAccount({
+      uid: sa.uid,
+      label,
+      aspspName: label,
+      country: (old && old.country) || "ES",
+      category: (old && old.category) || inferBankCategory(label, label),
+      balance: old && typeof old.balance === "number" && isFinite(old.balance) ? old.balance : null,
+      currency: (old && old.currency) || "EUR",
+      updatedAt: (old && old.updatedAt) || 0,
+      validUntil: old && old.uid === sa.uid ? (old.validUntil || "") : "",
+      expired: old && old.uid === sa.uid ? Boolean(old.expired) : false,
+      fromSecret: true,
+      pendingSecret: false
+    }));
+  });
+
+  // Mantener solo cuentas recién vinculadas manualmente que aún no se copiaron a EB_ACCOUNTS
+  // y que no compartan banco/saldo exacto con una cuenta ya incluida en EB_ACCOUNTS
+  const secretLabels = new Set(nextAccounts.map((a) => a.label.toLowerCase()));
+  prev.accounts.forEach((old) => {
+    if (!old.pendingSecret || !old.uid || secretUids.has(old.uid)) return;
+    const sameName = old.aspspName && secretLabels.has(old.aspspName.toLowerCase());
+    if (!sameName) nextAccounts.push(old);
+  });
+
+  const next = { accounts: nextAccounts };
+  saveBank(next);
+  return next;
+}
+
 export async function syncSecretBankAccounts(bankObj = null) {
   let bank = normalizeBank(bankObj || loadBank());
   const base = getWorkerUrl();
@@ -290,15 +339,9 @@ export async function syncSecretBankAccounts(bankObj = null) {
     if (!r.ok) return { ok: false, bank, count: 0 };
     const j = await r.json().catch(() => null);
     const list = (j && Array.isArray(j.accounts)) ? j.accounts : [];
-    list.forEach((sa) => {
-      if (!sa || !sa.uid) return;
-      bank = upsertBankAccount(bank, {
-        uid: sa.uid,
-        label: sa.label || "Cuenta bancaria",
-        aspspName: sa.label || "",
-        fromSecret: true
-      });
-    });
+    if (list.length) {
+      bank = reconcileSecretBankAccounts(bank, list);
+    }
     return { ok: true, bank, count: list.length };
   } catch (e) {
     return { ok: false, bank, count: 0 };
@@ -363,7 +406,8 @@ export async function handleBankCallbackIfPresent() {
         country,
         currency: accounts[0].currency || "EUR",
         validUntil,
-        expired: false
+        expired: false,
+        pendingSecret: true
       });
       const balRes = await fetchBankBalance(bank, accounts[0].uid);
       bank = balRes.bank;

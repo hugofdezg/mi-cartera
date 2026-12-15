@@ -380,14 +380,36 @@ export function applyIbkrData(state, parsed) {
     res.opsAdd++;
   });
 
+  // Limpiar duplicados manuales si ya existe la transferencia oficial de IBKR (±3 días por liquidación SEPA)
+  const ibkrTrfs = state.transfers.filter((x) => String(x.id).startsWith("ibkr-ct-"));
+  if (ibkrTrfs.length) {
+    state.transfers = state.transfers.filter((ex) => {
+      if (String(ex.id).startsWith("ibkr-")) return true;
+      const exMs = new Date(ex.date).getTime();
+      const shadowed = ibkrTrfs.some((it) =>
+        it.kind === ex.kind &&
+        Math.abs(it.amount - ex.amount) <= 0.02 &&
+        Math.abs(new Date(it.date).getTime() - exMs) / 86400000 <= 3
+      );
+      if (shadowed) state.deleted[ex.id] = Date.now();
+      return !shadowed;
+    });
+  }
+
   const existingTrfIds = new Set(state.transfers.map((t) => t.id));
   parsed.transfers.forEach((t) => {
     if (existingTrfIds.has(t.id) || state.deleted[t.id]) return;
-    const dupManual = state.transfers.some((ex) =>
-      ex.date === t.date &&
-      ex.kind === t.kind &&
-      Math.abs(ex.amount - t.amount) <= 0.02
-    );
+    const tMs = new Date(t.date).getTime();
+    const dupManual = state.transfers.some((ex) => {
+      if (ex.kind !== t.kind || Math.abs(ex.amount - t.amount) > 0.02) return false;
+      if (ex.date === t.date) return true;
+      // Las transferencias SEPA suelen liquidar en IBKR 1-3 días después de emitirlas manualmente
+      if (!String(ex.id).startsWith("ibkr-")) {
+        const diffDays = Math.abs(new Date(ex.date).getTime() - tMs) / 86400000;
+        if (diffDays <= 3) return true;
+      }
+      return false;
+    });
     if (dupManual) return;
 
     state.transfers.push(t);
