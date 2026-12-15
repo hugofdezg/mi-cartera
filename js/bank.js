@@ -40,7 +40,7 @@ export function saveBank(b) {
 export function clearBank() {
   try {
     localStorage.removeItem(K_BANK);
-    sessionStorage.removeItem(K_OAUTH);
+    localStorage.removeItem(K_OAUTH);
   } catch (e) {}
   return blankBank();
 }
@@ -110,7 +110,8 @@ export async function startBankAuth(aspspName) {
   const state = generateCsrfState();
   const redirectUrl = `${window.location.origin}${window.location.pathname}`;
   try {
-    sessionStorage.setItem(K_OAUTH, JSON.stringify({ state, aspspName, ts: Date.now() }));
+    // Usar localStorage (mismo origen, TTL 15 min y borrado de un solo uso) para sobrevivir al salto de app en iOS
+    localStorage.setItem(K_OAUTH, JSON.stringify({ state, aspspName, ts: Date.now() }));
   } catch (e) {}
 
   try {
@@ -145,9 +146,9 @@ export async function handleBankCallbackIfPresent() {
 
   let stored = null;
   try {
-    const raw = sessionStorage.getItem(K_OAUTH);
+    const raw = localStorage.getItem(K_OAUTH);
     if (raw) stored = JSON.parse(raw);
-    sessionStorage.removeItem(K_OAUTH);
+    localStorage.removeItem(K_OAUTH);
   } catch (e) {}
 
   if (errParam) {
