@@ -702,23 +702,37 @@ export function viewBanco(state, c, ctx) {
       "</div>";
 
     recentAll.sort((a, b) => (a.date < b.date ? 1 : a.date > b.date ? -1 : 0));
-    const mvMode = ctx.bankMovFilter || "top5";
-    const visible = mvMode === "in"
-      ? recentAll.filter((m) => m.amount >= 0)
-      : mvMode === "out"
-        ? recentAll.filter((m) => m.amount < 0)
-        : mvMode === "all"
-          ? recentAll
-          : recentAll.slice(0, 5);
+    const dir = ctx.bankMovDir || "all";
+    const lim = ctx.bankMovLimit || "5";
 
-    const pills = '<div class="pills full" style="margin-top:0;margin-bottom:10px" role="tablist" aria-label="Filtrar movimientos del mes">' +
-      `<button type="button" data-bankview="top5" class="${mvMode === "top5" ? "on" : ""}">Últimos 5</button>` +
-      `<button type="button" data-bankview="in" class="${mvMode === "in" ? "on" : ""}">Ingresos</button>` +
-      `<button type="button" data-bankview="out" class="${mvMode === "out" ? "on" : ""}">Gastos</button>` +
-      `<button type="button" data-bankview="all" class="${mvMode === "all" ? "on" : ""}">Todo (${recentAll.length})</button>` +
+    const byDir = dir === "in"
+      ? recentAll.filter((m) => m.amount >= 0)
+      : dir === "out"
+        ? recentAll.filter((m) => m.amount < 0)
+        : recentAll;
+
+    const visible = lim === "5"
+      ? byDir.slice(0, 5)
+      : lim === "10"
+        ? byDir.slice(0, 10)
+        : byDir;
+
+    const inCount = recentAll.filter((m) => m.amount >= 0).length;
+    const outCount = recentAll.length - inCount;
+
+    const dirPills = '<div class="pills full" style="margin-top:0;margin-bottom:6px" role="tablist" aria-label="Tipo de movimientos">' +
+      `<button type="button" data-bankdir="all" class="${dir === "all" ? "on" : ""}">Todos (${recentAll.length})</button>` +
+      `<button type="button" data-bankdir="in" class="${dir === "in" ? "on" : ""}">Ingresos (${inCount})</button>` +
+      `<button type="button" data-bankdir="out" class="${dir === "out" ? "on" : ""}">Gastos (${outCount})</button>` +
       "</div>";
 
-    let recHtml = pills;
+    const limPills = '<div class="pills full" style="margin-top:0;margin-bottom:10px" role="tablist" aria-label="Cantidad a mostrar">' +
+      `<button type="button" data-banklimit="5" class="${lim === "5" ? "on" : ""}">Últimos 5</button>` +
+      `<button type="button" data-banklimit="10" class="${lim === "10" ? "on" : ""}">Últimos 10</button>` +
+      `<button type="button" data-banklimit="all" class="${lim === "all" ? "on" : ""}">Todo el mes</button>` +
+      "</div>";
+
+    let recHtml = dirPills + limPills;
     if (!visible.length) {
       recHtml += `<div class="empty" style="padding:8px 0">No hay movimientos en esta vista para ${esc(curMonthName)}.</div>`;
     } else {

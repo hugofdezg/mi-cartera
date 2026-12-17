@@ -41,7 +41,8 @@ const ctx = {
   bankMsg: "",
   bankCountry: "ES",
   bankQuery: "Trade Republic",
-  bankMovFilter: "top5",
+  bankMovDir: "all",
+  bankMovLimit: "5",
   bankAspsps: [],
   bankPendingAccounts: [],
   bankPendingMeta: null
@@ -674,9 +675,16 @@ document.addEventListener("click", (e) => {
     return;
   }
 
-  const bankViewBtn = e.target.closest("[data-bankview]");
-  if (bankViewBtn) {
-    ctx.bankMovFilter = bankViewBtn.dataset.bankview || "top5";
+  const bankDirBtn = e.target.closest("[data-bankdir]");
+  if (bankDirBtn) {
+    ctx.bankMovDir = bankDirBtn.dataset.bankdir || "all";
+    render();
+    return;
+  }
+
+  const bankLimBtn = e.target.closest("[data-banklimit]");
+  if (bankLimBtn) {
+    ctx.bankMovLimit = bankLimBtn.dataset.banklimit || "5";
     render();
     return;
   }
