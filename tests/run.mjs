@@ -9,7 +9,8 @@ import {
   accountsByCategory, applyBankCashflowResponse, bankBalanceByCategory,
   bankConsentDaysLeft, blankBankAccount, formatEbAccountsSecret, generateCsrfState,
   inferBankCategory, normalizeBank, reconcileSecretBankAccounts, rolloverBankCashflow,
-  setBankAccountCategory, totalBankBalance, upsertBankAccount, validateCallbackState
+  setBankAccountCategory, setMovementKind, toggleMovementInternal, totalBankBalance,
+  upsertBankAccount, validateCallbackState
 } from "../js/bank.js";
 import { csvDiv, csvOps, csvTrf } from "../js/export.js";
 
@@ -485,6 +486,63 @@ test("bank.js guarda máx 5 movimientos del mes y al acabar el mes archiva solo 
   assert(acc.cashflow === null, "al acabar el mes borra los movimientos individuales");
   assert(acc.monthlyTotals["2026-12"].income === 1200 && acc.monthlyTotals["2026-12"].expenses === 450, "archiva solo el total de diciembre");
   assert(!("recent" in acc.monthlyTotals["2026-12"]), "el archivo mensual nunca guarda movimientos individuales");
+});
+
+// 25. Traspasos internos: toggle de 1 toque recalcula gastos reales e internalOut al instante
+test("toggleMovementInternal excluye traspasos de 1600 € de gastos y los restaura si se desmarca", () => {
+  const s = blank();
+  let b = normalizeBank({ accounts: [{ uid: "u-im", label: "imagin", aspspName: "imagin", balance: 156.26 }] });
+  const dec15 = new Date(2026, 11, 15);
+  b = applyBankCashflowResponse(b, "u-im", {
+    current: { month: "2026-12", income: 2000, expenses: 1850, net: 150, internalOut: 0, internalIn: 0, count: 2, internalCount: 0 },
+    recent: [
+      { id: "tx-tr1600", date: "2026-12-15", amount: -1600, currency: "EUR", counterparty: "Trade Republic", isInternal: false },
+      { id: "tx-sup", date: "2026-12-14", amount: -250, currency: "EUR", counterparty: "Mercadona", isInternal: false }
+    ],
+    fetchedAt: dec15.getTime()
+  }, dec15);
+
+  const r1 = toggleMovementInternal(b, s, "u-im", "tx-tr1600");
+  assert(r1.ok && r1.isInternal === true, "marcado como traspaso");
+  const cf1 = r1.bank.accounts[0].cashflow;
+  assertNear(cf1.expenses, 250, 1e-6, "gastos reales bajan a 250 €");
+  assertNear(cf1.internalOut, 1600, 1e-6, "traspasos internos suben a 1600 €");
+  assertNear(cf1.net, 1750, 1e-6, "balance real del mes sube a +1750 €");
+  assert(s.bankRules.forceInternal.includes("tx-tr1600"), "id guardado en forceInternal");
+
+  const r2 = toggleMovementInternal(r1.bank, s, "u-im", "tx-tr1600");
+  assert(r2.ok && r2.isInternal === false, "desmarcado vuelve a gasto");
+  assertNear(r2.bank.accounts[0].cashflow.expenses, 1850, 1e-6, "gastos restaurados a 1850 €");
+  assert(s.bankRules.forceNormal.includes("tx-tr1600") && !s.bankRules.forceInternal.includes("tx-tr1600"), "id movido a forceNormal");
+});
+
+// 26. Reembolsos (Bizums de cena compartida): restan de gastos sin inflar ingresos
+test("setMovementKind con refund descuenta Bizums recibidos de gastos reales", () => {
+  const s = blank();
+  let b = normalizeBank({ accounts: [{ uid: "u-im", label: "imagin", aspspName: "imagin", balance: 156.26 }] });
+  const dec17 = new Date(2026, 11, 17);
+  b = applyBankCashflowResponse(b, "u-im", {
+    current: { month: "2026-12", income: 2090, grossExpenses: 120, refunds: 0, expenses: 120, net: 1970, internalOut: 0, internalIn: 0, count: 3, internalCount: 0, refundCount: 0 },
+    recent: [
+      { id: "tx-biz1", date: "2026-12-17", amount: 90, currency: "EUR", counterparty: "Bizum amigos", kind: "normal" },
+      { id: "tx-cena", date: "2026-12-17", amount: -120, currency: "EUR", counterparty: "Restaurante", kind: "normal" }
+    ],
+    fetchedAt: dec17.getTime()
+  }, dec17);
+
+  const r1 = setMovementKind(b, s, "u-im", "tx-biz1", "refund");
+  const cf = r1.bank.accounts[0].cashflow;
+  assert(r1.ok && r1.kind === "refund", "marcado como reembolso");
+  assertNear(cf.income, 2000, 1e-6, "ingresos reales bajan a 2000 € (sin ingresos falsos)");
+  assertNear(cf.expenses, 30, 1e-6, "gastos reales bajan de 120 € a 30 €");
+  assertNear(cf.refunds, 90, 1e-6, "registra 90 € de reembolsos");
+  assertNear(cf.net, 1970, 1e-6, "balance real del mes intacto");
+  assert(s.bankRules.forceRefund.includes("tx-biz1"), "id guardado en forceRefund");
+
+  // Volver a pasarlo a ingreso restaura exactamente los importes
+  const r2 = setMovementKind(r1.bank, s, "u-im", "tx-biz1", "normal");
+  assertNear(r2.bank.accounts[0].cashflow.expenses, 120, 1e-6, "gastos vuelven a 120 €");
+  assertNear(r2.bank.accounts[0].cashflow.income, 2090, 1e-6, "ingresos vuelven a 2090 €");
 });
 
 out(`\nResultado: ${passed} pasados, ${failed} fallidos.`);

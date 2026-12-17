@@ -620,7 +620,7 @@ function fmtMonthLabel(ym) {
   return txt.charAt(0).toUpperCase() + txt.slice(1);
 }
 
-export function viewBanco(c, ctx) {
+export function viewBanco(state, c, ctx) {
   const accs = accountsByCategory(ctx.bank, "checking");
   const bankBal = bankBalanceByCategory(ctx.bank, "checking");
   const totalBanks = totalBankBalance(ctx.bank) || 0;
@@ -650,6 +650,9 @@ export function viewBanco(c, ctx) {
   const curMonthName = now.toLocaleDateString("es-ES", { month: "long" });
   let curIncome = 0;
   let curExpenses = 0;
+  let curRefunds = 0;
+  let curInternalOut = 0;
+  let curInternalIn = 0;
   let curCount = 0;
   let curUpdatedAt = 0;
   let hasCashflow = false;
@@ -661,18 +664,24 @@ export function viewBanco(c, ctx) {
       hasCashflow = true;
       curIncome += a.cashflow.income || 0;
       curExpenses += a.cashflow.expenses || 0;
+      curRefunds += a.cashflow.refunds || 0;
+      curInternalOut += a.cashflow.internalOut || 0;
+      curInternalIn += a.cashflow.internalIn || 0;
       curCount += a.cashflow.count || 0;
       if ((a.cashflow.updatedAt || 0) > curUpdatedAt) curUpdatedAt = a.cashflow.updatedAt;
-      (a.cashflow.recent || []).forEach((m) => recentAll.push(m));
+      (a.cashflow.recent || []).forEach((m) => recentAll.push({ ...m, uid: a.uid }));
     }
     if (a.monthlyTotals && typeof a.monthlyTotals === "object") {
       Object.keys(a.monthlyTotals).forEach((ym) => {
         if (ym >= curYm) return;
         const mt = a.monthlyTotals[ym];
         if (!mt) return;
-        const agg = histByMonth[ym] || (histByMonth[ym] = { income: 0, expenses: 0, count: 0 });
+        const agg = histByMonth[ym] || (histByMonth[ym] = { income: 0, expenses: 0, refunds: 0, internalOut: 0, internalIn: 0, count: 0 });
         agg.income += mt.income || 0;
         agg.expenses += mt.expenses || 0;
+        agg.refunds += mt.refunds || 0;
+        agg.internalOut += mt.internalOut || 0;
+        agg.internalIn += mt.internalIn || 0;
         agg.count += mt.count || 0;
       });
     }
@@ -681,11 +690,15 @@ export function viewBanco(c, ctx) {
   if (hasCashflow) {
     const curNet = curIncome - curExpenses;
     const savePct = curIncome > 0 ? pctPlain.format(curNet / curIncome) : "";
+    const expSub = curRefunds > 0 ? `descontados ${eur.format(curRefunds)} en reembolsos` : "";
+    const trSub = curInternalIn > 0
+      ? `salidas ${eur.format(curInternalOut)} · entradas ${eur.format(curInternalIn)}`
+      : (curInternalOut > 0 ? "excluidos de gastos" : `${curCount} mov. · ${curUpdatedAt ? fmtShortTs(curUpdatedAt) : ""}`);
     h += '<div class="mgrid">' +
-      metric(`Ingresos (${curMonthName})`, `+${eur.format(curIncome)}`, "", "pos") +
-      metric(`Gastos (${curMonthName})`, `−${eur.format(curExpenses)}`, "", curExpenses > 0 ? "neg" : "") +
-      metric("Balance del mes", eurS.format(curNet), savePct ? `ahorro ${savePct}` : "", cls(curNet)) +
-      metric("Movimientos", String(curCount), curUpdatedAt ? `act. ${fmtShortTs(curUpdatedAt)}` : "") +
+      metric(`Ingresos reales (${curMonthName})`, `+${eur.format(curIncome)}`, "", "pos") +
+      metric(`Gastos reales (${curMonthName})`, `−${eur.format(curExpenses)}`, expSub, curExpenses > 0 ? "neg" : "") +
+      metric("Balance real del mes", eurS.format(curNet), savePct ? `ahorro ${savePct}` : "", cls(curNet)) +
+      metric("Traspasos internos", eur.format(curInternalOut + curInternalIn), trSub) +
       "</div>";
 
     recentAll.sort((a, b) => (a.date < b.date ? 1 : a.date > b.date ? -1 : 0));
@@ -697,15 +710,33 @@ export function viewBanco(c, ctx) {
       recHtml = '<div class="list" style="border-top:0">';
       top5.forEach((m) => {
         const isIn = m.amount >= 0;
-        const badge = isIn ? '<span class="badge dep">Ingreso</span>' : '<span class="badge wdr">Gasto</span>';
+        const kind = m.kind || (m.isInternal ? "internal" : "normal");
+        const badge = kind === "internal"
+          ? '<span class="badge buy">Traspaso</span>'
+          : kind === "refund"
+            ? '<span class="badge div">Reembolso</span>'
+            : (isIn ? '<span class="badge dep">Ingreso</span>' : '<span class="badge wdr">Gasto</span>');
+        const amtCls = kind === "internal" ? "" : (isIn ? "pos" : "neg");
+        let actions = "";
+        if (isIn) {
+          const opts = [];
+          if (kind !== "refund") opts.push(`<button class="linkbtn" style="font-size:11px" data-act="bank-set-kind" data-kind="refund" data-uid="${esc(m.uid || "")}" data-txid="${esc(m.id || "")}">Reembolso</button>`);
+          if (kind !== "normal") opts.push(`<button class="linkbtn" style="font-size:11px" data-act="bank-set-kind" data-kind="normal" data-uid="${esc(m.uid || "")}" data-txid="${esc(m.id || "")}">Ingreso</button>`);
+          if (kind !== "internal") opts.push(`<button class="linkbtn" style="font-size:11px" data-act="bank-set-kind" data-kind="internal" data-uid="${esc(m.uid || "")}" data-txid="${esc(m.id || "")}">Traspaso</button>`);
+          actions = `<div style="display:flex;gap:8px;justify-content:flex-end;margin-top:3px">${opts.join("")}</div>`;
+        } else {
+          const nextK = kind === "internal" ? "normal" : "internal";
+          const txt = kind === "internal" ? "Contar gasto" : "Es traspaso";
+          actions = `<div style="margin-top:3px"><button class="linkbtn" style="font-size:11px" data-act="bank-set-kind" data-kind="${nextK}" data-uid="${esc(m.uid || "")}" data-txid="${esc(m.id || "")}">${txt}</button></div>`;
+        }
         recHtml += `<div class="item" style="cursor:default">` +
-          `<div class="l"><div class="t">${badge}${esc(m.counterparty)}</div><div class="d">${fmtDate(m.date)}</div></div>` +
-          `<div class="r"><b class="${isIn ? "pos" : "neg"}">${isIn ? "+" : "−"}${eur.format(Math.abs(m.amount))}</b></div>` +
+          `<div class="l"><div class="t">${badge}${esc(m.counterparty)}</div><div class="d">${fmtDate(m.date)}${kind === "refund" ? " · resta de gastos" : ""}</div></div>` +
+          `<div class="r"><b class="${amtCls}">${isIn ? "+" : "−"}${eur.format(Math.abs(m.amount))}</b>${actions}</div>` +
           `</div>`;
       });
       recHtml += "</div>";
     }
-    recHtml += '<div class="note">Al terminar el mes, estos movimientos se borran automáticamente y solo se guarda el total mensual.</div>';
+    recHtml += '<div class="note"><b>Reembolso</b> resta el Bizum recibido de tus <i>Gastos reales</i> (ideal para cenas compartidas). <b>Traspaso</b> excluye envíos entre tus propias cuentas. Al acabar el mes se guarda solo el total mensual.</div>';
     h += panelSec(`Últimos 5 movimientos (${curMonthName})`, recHtml);
   } else {
     h += panelSec(
@@ -714,15 +745,26 @@ export function viewBanco(c, ctx) {
     );
   }
 
+  // Reglas automáticas de traspasos y reembolsos
+  const kwText = ((state.bankRules && state.bankRules.keywords) || []).join(", ");
+  const refKwText = ((state.bankRules && state.bankRules.refundKeywords) || []).join(", ");
+  h += '<details class="acc-box"><summary>Reglas automáticas (traspasos y reembolsos)</summary>' +
+    '<p class="note" style="margin-top:8px"><b>Traspasos internos:</b> movimientos entre tus cuentas (ej. Trade Republic, IBKR o tu nombre) que se excluyen de gastos e ingresos.</p>' +
+    `<label class="f">Palabras clave de traspasos (separadas por comas)<input id="bank-rules-kw" autocomplete="off" value="${esc(kwText)}" placeholder="Trade Republic, Interactive Brokers, IBKR, tu nombre…"></label>` +
+    '<p class="note" style="margin-top:10px"><b>Reembolsos (solo entradas +):</b> Bizums o devoluciones recibidas que restan de <i>Gastos reales</i>. Los Bizums que tú envías siguen contando como gasto.</p>' +
+    `<label class="f">Palabras clave de reembolsos (separadas por comas)<input id="bank-rules-ref" autocomplete="off" value="${esc(refKwText)}" placeholder="Bizum, Devolucion, Reembolso"></label>` +
+    `<button class="btn ghost wide" data-act="bank-rules-save"${ctx.bankBusy ? " disabled" : ""}>Guardar reglas y recalcular mes</button></details>`;
+
   const closedMonths = Object.keys(histByMonth).sort().reverse();
   if (closedMonths.length) {
     const mRows = closedMonths.map((ym) => {
       const m = histByMonth[ym];
       const net = m.income - m.expenses;
+      const tr = (m.internalOut + m.internalIn) > 0 ? ` · trasp. ${eur.format(m.internalOut + m.internalIn)}` : "";
       return li(
         esc(fmtMonthLabel(ym)),
         `<span class="${cls(net)}">${eurS.format(net)}</span>`,
-        `ingr. +${eur.format(m.income)} · gast. −${eur.format(m.expenses)}`
+        `ingr. +${eur.format(m.income)} · gast. −${eur.format(m.expenses)}${tr}`
       );
     }).join("");
     h += `<details class="acc-box"><summary>Histórico mensual · solo totales (${closedMonths.length})</summary><div class="ledger">${mRows}</div></details>`;

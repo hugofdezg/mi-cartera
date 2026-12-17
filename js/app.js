@@ -15,7 +15,8 @@ import {
   bankBalanceByCategory, fetchAllBankBalances, fetchBankBalance, fetchCheckingCashflows,
   fetchSpanishBanks, handleBankCallbackIfPresent, hasBankAccounts, loadBank,
   needsAutoBankRefresh, needsAutoCashflowRefresh, removeBankAccount,
-  setBankAccountCategory, startBankAuth, syncSecretBankAccounts, upsertBankAccount
+  setBankAccountCategory, setMovementKind, startBankAuth, syncSecretBankAccounts,
+  upsertBankAccount
 } from "./bank.js";
 import { buildXlsx, csvDiv, csvOps, csvTrf, saveFile } from "./export.js";
 import {
@@ -93,7 +94,7 @@ function render() {
     : tab === "inv"
       ? viewInversiones(state, c, ctx, fOps, fTrf)
       : tab === "banco"
-        ? viewBanco(c, ctx)
+        ? viewBanco(state, c, ctx)
         : tab === "remun"
           ? viewRemun(state, c, ctx)
           : viewMas(state, c, ctx);
@@ -578,7 +579,7 @@ async function runBankRefresh(silent = false, includeCashflow = false) {
   syncRemunSnapshot();
   let cfErr = "";
   if (includeCashflow) {
-    const cf = await fetchCheckingCashflows(ctx.bank);
+    const cf = await fetchCheckingCashflows(ctx.bank, state.bankRules);
     ctx.bank = cf.bank;
     if (!cf.ok && cf.msg) cfErr = cf.msg;
   }
@@ -631,7 +632,7 @@ async function initBankAndAutoRefresh() {
     if (needsAutoBankRefresh(ctx.bank)) {
       await runBankRefresh(true, needsAutoCashflowRefresh(ctx.bank));
     } else if (needsAutoCashflowRefresh(ctx.bank)) {
-      const cf = await fetchCheckingCashflows(ctx.bank);
+      const cf = await fetchCheckingCashflows(ctx.bank, state.bankRules);
       ctx.bank = cf.bank;
       if (cf.anyOk) render();
     }
@@ -732,6 +733,29 @@ document.addEventListener("click", (e) => {
     else { tab = "mas"; render(); runBankSearch(); }
   } else if (a === "bank-refresh") runBankRefresh(false, false);
   else if (a === "bank-refresh-full") runBankRefresh(false, true);
+  else if (a === "bank-set-kind") {
+    const nextKind = t.dataset.kind || "normal";
+    const res = setMovementKind(ctx.bank, state, t.dataset.uid || "", t.dataset.txid || "", nextKind);
+    if (res.ok) {
+      ctx.bank = res.bank;
+      persist(false);
+      render();
+      const msg = res.kind === "internal"
+        ? `Excluido como traspaso interno (${res.counterparty}).`
+        : res.kind === "refund"
+          ? `Marcado como reembolso: descuenta de gastos (${res.counterparty}).`
+          : `Vuelve a contar en el mes (${res.counterparty}).`;
+      showToast(msg);
+    }
+  } else if (a === "bank-rules-save") {
+    const parseKw = (raw) => Array.from(new Set(String(raw || "").split(",").map((s) => s.trim().slice(0, 40)).filter((s) => s.length >= 2))).slice(0, 30);
+    state.bankRules.keywords = parseKw(val("bank-rules-kw"));
+    state.bankRules.refundKeywords = parseKw(val("bank-rules-ref"));
+    state.bankRulesU = Date.now();
+    persist(false);
+    showToast("Reglas guardadas. Recalculando mes…");
+    runBankRefresh(false, true);
+  }
   else if (a === "bank-pick-acc") {
     const meta = ctx.bankPendingMeta || {};
     ctx.bank = upsertBankAccount(ctx.bank, {

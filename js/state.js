@@ -3,7 +3,9 @@
 import { DATE_RE, clampNum } from "./format.js";
 
 export const LS_KEY = "mi-cartera.v1";
-export const APP_VERSION = "27";
+export const APP_VERSION = "28";
+export const DEFAULT_TRANSFER_KEYWORDS = ["Trade Republic", "Interactive Brokers", "IBKR", "Traspaso"];
+export const DEFAULT_REFUND_KEYWORDS = ["Bizum", "Devolucion", "Reembolso"];
 
 export function blank() {
   return {
@@ -21,6 +23,14 @@ export function blank() {
     remun: { rate: 2.5, taxPct: 19, startDate: "" },
     remunU: 0,
     remunHistory: [],
+    bankRules: {
+      keywords: DEFAULT_TRANSFER_KEYWORDS.slice(),
+      refundKeywords: DEFAULT_REFUND_KEYWORDS.slice(),
+      forceInternal: [],
+      forceRefund: [],
+      forceNormal: []
+    },
+    bankRulesU: 0,
     symbols: {},
     symbolsU: {},
     history: [],
@@ -172,6 +182,23 @@ export function cleanRemunHistoryEntry(h) {
   return { date: String(h.date), balance, u: Number(h.u) || 0 };
 }
 
+export function cleanBankRules(r) {
+  const src = r && typeof r === "object" ? r : {};
+  const cleanKw = (arr, def) => Array.isArray(arr)
+    ? Array.from(new Set(arr.map((s) => String(s || "").trim().slice(0, 40)).filter((s) => s.length >= 2))).slice(0, 30)
+    : def.slice();
+  const cleanIds = (arr) => Array.from(new Set(
+    (Array.isArray(arr) ? arr : []).map((s) => String(s || "").trim()).filter((s) => /^[a-z0-9_-]{3,32}$/i.test(s))
+  )).slice(-60);
+  return {
+    keywords: cleanKw(src.keywords, DEFAULT_TRANSFER_KEYWORDS),
+    refundKeywords: cleanKw(src.refundKeywords, DEFAULT_REFUND_KEYWORDS),
+    forceInternal: cleanIds(src.forceInternal),
+    forceRefund: cleanIds(src.forceRefund),
+    forceNormal: cleanIds(src.forceNormal)
+  };
+}
+
 export function cleanGoal(g) {
   if (!g || typeof g !== "object") return null;
   if (g.off) return { off: true, u: Number(g.u) || 0 };
@@ -201,6 +228,8 @@ export function normalize(s) {
     if (!rHist[h.date] || h.u >= rHist[h.date].u) rHist[h.date] = h;
   });
   b.remunHistory = Object.keys(rHist).sort().map((d) => rHist[d]);
+  b.bankRules = cleanBankRules(s.bankRules);
+  b.bankRulesU = Number(s.bankRulesU) || 0;
   b.symbols = cleanSymbols(s.symbols);
   b.symbolsU = numMap(s.symbolsU);
 

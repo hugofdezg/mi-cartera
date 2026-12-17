@@ -41,7 +41,7 @@ function corsHeaders(request, env, strictOrigin = false) {
   }
   const h = {
     "Access-Control-Allow-Methods": "GET, POST, OPTIONS",
-    "Access-Control-Allow-Headers": "Content-Type, X-Worker-Key, X-Bank-Account",
+    "Access-Control-Allow-Headers": "Content-Type, X-Worker-Key, X-Bank-Account, X-Transfer-Rules, X-Transfer-Ids, X-Refund-Rules, X-Refund-Ids, X-Keep-Ids",
     "Access-Control-Max-Age": "86400",
     "Vary": "Origin"
   };
@@ -571,6 +571,27 @@ function fmtIsoDate(d) {
   return `${d.getUTCFullYear()}-${pad2(d.getUTCMonth() + 1)}-${pad2(d.getUTCDate())}`;
 }
 
+function foldText(s) {
+  return String(s || "").normalize("NFD").replace(/[\u0300-\u036f]/g, "").toLowerCase();
+}
+
+function txHash(parts) {
+  const str = parts.join("|");
+  let h = 2166136261;
+  for (let i = 0; i < str.length; i++) {
+    h ^= str.charCodeAt(i);
+    h = Math.imul(h, 16777619);
+  }
+  return (h >>> 0).toString(36);
+}
+
+function parseHeaderList(raw, maxItems = 40) {
+  if (!raw) return [];
+  let decoded = String(raw);
+  try { decoded = decodeURIComponent(decoded); } catch (e) {}
+  return decoded.split(",").map((s) => s.trim()).filter(Boolean).slice(0, maxItems);
+}
+
 async function handleBankCashflow(request, env, corsH) {
   const secretAccounts = parseSecretBankAccounts(env);
   const reqUid = String(request.headers.get("X-Bank-Account") || "").trim();
@@ -579,6 +600,12 @@ async function handleBankCashflow(request, env, corsH) {
   if (!uid || !UUID_RE.test(uid)) {
     return jsonResp({ error: "No hay cuenta bancaria conectada." }, 400, corsH);
   }
+
+  const ruleKeywords = parseHeaderList(request.headers.get("X-Transfer-Rules"), 30).map(foldText).filter((k) => k.length >= 2);
+  const refundKeywords = parseHeaderList(request.headers.get("X-Refund-Rules"), 30).map(foldText).filter((k) => k.length >= 2);
+  const forceIds = new Set(parseHeaderList(request.headers.get("X-Transfer-Ids"), 60));
+  const refundIds = new Set(parseHeaderList(request.headers.get("X-Refund-Ids"), 60));
+  const keepIds = new Set(parseHeaderList(request.headers.get("X-Keep-Ids"), 60));
 
   const now = new Date();
   const curYear = now.getUTCFullYear();
@@ -616,13 +643,25 @@ async function handleBankCashflow(request, env, corsH) {
     if (!continuationKey) break;
   }
 
-  const cur = { month: curMonth, income: 0, expenses: 0, net: 0, count: 0 };
-  const prev = { month: prevMonth, income: 0, expenses: 0, net: 0, count: 0 };
+  const mkBucket = (month) => ({
+    month,
+    income: 0,
+    grossExpenses: 0,
+    refunds: 0,
+    expenses: 0,
+    net: 0,
+    internalOut: 0,
+    internalIn: 0,
+    count: 0,
+    internalCount: 0,
+    refundCount: 0
+  });
+  const cur = mkBucket(curMonth);
+  const prev = mkBucket(prevMonth);
   const curMovements = [];
 
   allTx.forEach((tx, idx) => {
     if (!tx || !tx.transaction_amount) return;
-    // Ignorar operaciones rechazadas/canceladas si el banco las incluye
     if (tx.status && !/BOOK|PDNG/i.test(String(tx.status))) return;
     const rawAmt = Number(tx.transaction_amount.amount);
     if (!isFinite(rawAmt) || rawAmt === 0) return;
@@ -632,43 +671,73 @@ async function handleBankCashflow(request, env, corsH) {
     const date = String(tx.booking_date || tx.value_date || tx.transaction_date || "").slice(0, 10);
     if (!/^\d{4}-\d{2}-\d{2}$/.test(date)) return;
     const ym = date.slice(0, 7);
+    if (ym !== curMonth && ym !== prevMonth) return;
+
+    const counterparty = extractCounterparty(tx, isCredit);
+    const remRaw = Array.isArray(tx.remittance_information)
+      ? tx.remittance_information.join(" ")
+      : (tx.remittance_information || tx.note || "");
+    const matchTarget = foldText([counterparty, remRaw, tx.creditor && tx.creditor.name, tx.debtor && tx.debtor.name].filter(Boolean).join(" "));
+    const signedAmt = isCredit ? +absAmt.toFixed(2) : -(+absAmt.toFixed(2));
+    const id = tx.entry_reference
+      ? txHash([String(tx.entry_reference)])
+      : txHash([date, String(signedAmt), counterparty]);
+
+    // Clasificación: normal (ingreso/gasto real), internal (traspaso propio) o refund (solo entradas: resta de gastos)
+    let kind = "normal";
+    if (keepIds.has(id)) kind = "normal";
+    else if (forceIds.has(id)) kind = "internal";
+    else if (isCredit && refundIds.has(id)) kind = "refund";
+    else if (ruleKeywords.length && ruleKeywords.some((kw) => matchTarget.includes(kw))) kind = "internal";
+    else if (isCredit && refundKeywords.length && refundKeywords.some((kw) => matchTarget.includes(kw))) kind = "refund";
+
+    const bucket = ym === curMonth ? cur : prev;
+    if (kind === "internal") {
+      if (isCredit) bucket.internalIn += absAmt;
+      else bucket.internalOut += absAmt;
+      bucket.internalCount += 1;
+    } else if (kind === "refund") {
+      bucket.refunds += absAmt;
+      bucket.refundCount += 1;
+    } else {
+      if (isCredit) bucket.income += absAmt;
+      else bucket.grossExpenses += absAmt;
+      bucket.count += 1;
+    }
 
     if (ym === curMonth) {
-      if (isCredit) cur.income += absAmt;
-      else cur.expenses += absAmt;
-      cur.count += 1;
       curMovements.push({
+        id,
         date,
-        amount: isCredit ? absAmt : -absAmt,
+        amount: signedAmt,
         currency: String(tx.transaction_amount.currency || "EUR").toUpperCase(),
-        counterparty: extractCounterparty(tx, isCredit),
+        counterparty,
+        kind,
+        isInternal: kind === "internal",
         order: idx
       });
-    } else if (ym === prevMonth) {
-      if (isCredit) prev.income += absAmt;
-      else prev.expenses += absAmt;
-      prev.count += 1;
     }
   });
 
-  cur.income = +cur.income.toFixed(2);
-  cur.expenses = +cur.expenses.toFixed(2);
-  cur.net = +(cur.income - cur.expenses).toFixed(2);
+  [cur, prev].forEach((b) => {
+    b.income = +b.income.toFixed(2);
+    b.grossExpenses = +b.grossExpenses.toFixed(2);
+    b.refunds = +b.refunds.toFixed(2);
+    b.expenses = +Math.max(0, b.grossExpenses - b.refunds).toFixed(2);
+    b.net = +(b.income - b.expenses).toFixed(2);
+    b.internalOut = +b.internalOut.toFixed(2);
+    b.internalIn = +b.internalIn.toFixed(2);
+  });
 
-  prev.income = +prev.income.toFixed(2);
-  prev.expenses = +prev.expenses.toFixed(2);
-  prev.net = +(prev.income - prev.expenses).toFixed(2);
-
-  // Ordenar descendente por fecha y devolver únicamente los 5 últimos movimientos del mes actual
   curMovements.sort((a, b) => (a.date < b.date ? 1 : a.date > b.date ? -1 : a.order - b.order));
-  const recent = curMovements.slice(0, 5).map(({ date, amount, currency, counterparty }) => ({
-    date, amount, currency, counterparty
+  const recent = curMovements.slice(0, 5).map(({ id, date, amount, currency, counterparty, kind, isInternal }) => ({
+    id, date, amount, currency, counterparty, kind, isInternal
   }));
 
   return jsonResp({
     uid,
     current: cur,
-    previous: prev.count > 0 ? prev : null,
+    previous: (prev.count > 0 || prev.internalCount > 0 || prev.refundCount > 0) ? prev : null,
     recent,
     fetchedAt: Date.now()
   }, 200, corsH);

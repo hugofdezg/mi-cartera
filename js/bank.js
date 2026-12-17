@@ -15,14 +15,32 @@ function currentYm(now = new Date()) {
 function cleanMonthlyTotal(m) {
   if (!m || typeof m !== "object") return null;
   const income = Number(m.income);
-  const expenses = Number(m.expenses);
+  const rawExp = Number(m.expenses);
+  const refunds = Number(m.refunds) || 0;
+  const grossExpenses = m.grossExpenses !== undefined && isFinite(Number(m.grossExpenses))
+    ? Number(m.grossExpenses)
+    : (isFinite(rawExp) ? rawExp + Math.max(0, refunds) : NaN);
+  const internalOut = Number(m.internalOut) || 0;
+  const internalIn = Number(m.internalIn) || 0;
   const count = Number(m.count) || 0;
-  if (!isFinite(income) || !isFinite(expenses)) return null;
+  const internalCount = Number(m.internalCount) || 0;
+  const refundCount = Number(m.refundCount) || 0;
+  if (!isFinite(income) || !isFinite(grossExpenses)) return null;
+  const cleanGross = +Math.max(0, grossExpenses).toFixed(2);
+  const cleanRef = +Math.max(0, refunds).toFixed(2);
+  const cleanExp = +Math.max(0, cleanGross - cleanRef).toFixed(2);
+  const cleanInc = +Math.max(0, income).toFixed(2);
   return {
-    income: +Math.max(0, income).toFixed(2),
-    expenses: +Math.max(0, expenses).toFixed(2),
-    net: +(Math.max(0, income) - Math.max(0, expenses)).toFixed(2),
-    count
+    income: cleanInc,
+    grossExpenses: cleanGross,
+    refunds: cleanRef,
+    expenses: cleanExp,
+    net: +(cleanInc - cleanExp).toFixed(2),
+    internalOut: +Math.max(0, internalOut).toFixed(2),
+    internalIn: +Math.max(0, internalIn).toFixed(2),
+    count,
+    internalCount,
+    refundCount
   };
 }
 
@@ -34,11 +52,21 @@ function cleanCashflow(cf) {
     if (!r || typeof r !== "object") return null;
     const amt = Number(r.amount);
     if (!isFinite(amt)) return null;
+    const date = String(r.date || "").slice(0, 10);
+    const counterparty = String(r.counterparty || (amt >= 0 ? "Ingreso" : "Gasto")).slice(0, 72);
+    const id = String(r.id || `${date}_${amt}_${counterparty.slice(0, 12)}`).replace(/[^a-z0-9_-]/gi, "").slice(0, 32);
+    let kind = r.kind === "internal" || r.kind === "refund" || r.kind === "normal"
+      ? r.kind
+      : (r.isInternal ? "internal" : "normal");
+    if (kind === "refund" && amt < 0) kind = "normal";
     return {
-      date: String(r.date || "").slice(0, 10),
+      id,
+      date,
       amount: +amt.toFixed(2),
       currency: String(r.currency || "EUR").toUpperCase(),
-      counterparty: String(r.counterparty || (amt >= 0 ? "Ingreso" : "Gasto")).slice(0, 72)
+      counterparty,
+      kind,
+      isInternal: kind === "internal"
     };
   }).filter(Boolean);
   return {
@@ -602,7 +630,103 @@ export function needsAutoCashflowRefresh(b, maxAgeMs = 6 * 60 * 60 * 1000) {
   return checking.some((a) => !a.expired && a.uid && (!a.cashflow || a.cashflow.month !== ym || !a.cashflow.updatedAt || (now - a.cashflow.updatedAt) > maxAgeMs));
 }
 
-export async function fetchBankCashflow(bankObj = null, targetUid = "") {
+export function setMovementKind(bankObj, state, uid, txId, nextKind) {
+  const bank = normalizeBank(bankObj);
+  const acc = uid ? bank.accounts.find((a) => a.uid === uid) : accountsByCategory(bank, "checking")[0];
+  if (!acc || !acc.cashflow || !Array.isArray(acc.cashflow.recent)) return { ok: false, bank };
+
+  const mv = acc.cashflow.recent.find((m) => m.id === txId);
+  if (!mv) return { ok: false, bank };
+
+  const isCredit = mv.amount >= 0;
+  const validNext = nextKind === "internal" ? "internal" : (nextKind === "refund" && isCredit ? "refund" : "normal");
+  const prevKind = mv.kind || (mv.isInternal ? "internal" : "normal");
+  if (validNext === prevKind) return { ok: true, bank, kind: validNext, counterparty: mv.counterparty };
+
+  const absAmt = Math.abs(mv.amount);
+  const cf = acc.cashflow;
+
+  // 1. Revertir efecto del tipo anterior
+  if (prevKind === "internal") {
+    if (isCredit) cf.internalIn = +Math.max(0, cf.internalIn - absAmt).toFixed(2);
+    else cf.internalOut = +Math.max(0, cf.internalOut - absAmt).toFixed(2);
+    cf.internalCount = Math.max(0, (cf.internalCount || 0) - 1);
+  } else if (prevKind === "refund") {
+    cf.refunds = +Math.max(0, (cf.refunds || 0) - absAmt).toFixed(2);
+    cf.refundCount = Math.max(0, (cf.refundCount || 0) - 1);
+  } else {
+    if (isCredit) cf.income = +Math.max(0, cf.income - absAmt).toFixed(2);
+    else cf.grossExpenses = +Math.max(0, cf.grossExpenses - absAmt).toFixed(2);
+    cf.count = Math.max(0, (cf.count || 0) - 1);
+  }
+
+  // 2. Aplicar efecto del nuevo tipo
+  if (validNext === "internal") {
+    if (isCredit) cf.internalIn = +(cf.internalIn + absAmt).toFixed(2);
+    else cf.internalOut = +(cf.internalOut + absAmt).toFixed(2);
+    cf.internalCount = (cf.internalCount || 0) + 1;
+  } else if (validNext === "refund") {
+    cf.refunds = +((cf.refunds || 0) + absAmt).toFixed(2);
+    cf.refundCount = (cf.refundCount || 0) + 1;
+  } else {
+    if (isCredit) cf.income = +(cf.income + absAmt).toFixed(2);
+    else cf.grossExpenses = +(cf.grossExpenses + absAmt).toFixed(2);
+    cf.count = (cf.count || 0) + 1;
+  }
+
+  cf.expenses = +Math.max(0, cf.grossExpenses - (cf.refunds || 0)).toFixed(2);
+  cf.net = +(cf.income - cf.expenses).toFixed(2);
+  mv.kind = validNext;
+  mv.isInternal = validNext === "internal";
+
+  if (state && state.bankRules) {
+    const fi = new Set(state.bankRules.forceInternal || []);
+    const fr = new Set(state.bankRules.forceRefund || []);
+    const fn = new Set(state.bankRules.forceNormal || []);
+    fi.delete(txId); fr.delete(txId); fn.delete(txId);
+    if (validNext === "internal") fi.add(txId);
+    else if (validNext === "refund") fr.add(txId);
+    else fn.add(txId);
+    state.bankRules.forceInternal = Array.from(fi).slice(-60);
+    state.bankRules.forceRefund = Array.from(fr).slice(-60);
+    state.bankRules.forceNormal = Array.from(fn).slice(-60);
+    state.bankRulesU = Date.now();
+  }
+
+  saveBank(bank);
+  return { ok: true, bank, kind: validNext, isInternal: validNext === "internal", counterparty: mv.counterparty };
+}
+
+export function toggleMovementInternal(bankObj, state, uid, txId) {
+  const bank = normalizeBank(bankObj);
+  const acc = uid ? bank.accounts.find((a) => a.uid === uid) : accountsByCategory(bank, "checking")[0];
+  const mv = acc && acc.cashflow && Array.isArray(acc.cashflow.recent) ? acc.cashflow.recent.find((m) => m.id === txId) : null;
+  const next = mv && (mv.kind === "internal" || mv.isInternal) ? "normal" : "internal";
+  return setMovementKind(bank, state, uid, txId, next);
+}
+
+function buildRuleHeaders(bankRules) {
+  const h = {};
+  if (!bankRules || typeof bankRules !== "object") return h;
+  if (Array.isArray(bankRules.keywords) && bankRules.keywords.length) {
+    h["X-Transfer-Rules"] = encodeURIComponent(bankRules.keywords.join(","));
+  }
+  if (Array.isArray(bankRules.refundKeywords) && bankRules.refundKeywords.length) {
+    h["X-Refund-Rules"] = encodeURIComponent(bankRules.refundKeywords.join(","));
+  }
+  if (Array.isArray(bankRules.forceInternal) && bankRules.forceInternal.length) {
+    h["X-Transfer-Ids"] = bankRules.forceInternal.join(",");
+  }
+  if (Array.isArray(bankRules.forceRefund) && bankRules.forceRefund.length) {
+    h["X-Refund-Ids"] = bankRules.forceRefund.join(",");
+  }
+  if (Array.isArray(bankRules.forceNormal) && bankRules.forceNormal.length) {
+    h["X-Keep-Ids"] = bankRules.forceNormal.join(",");
+  }
+  return h;
+}
+
+export async function fetchBankCashflow(bankObj = null, targetUid = "", bankRules = null) {
   let bank = normalizeBank(bankObj || loadBank());
   const base = getWorkerUrl();
   if (!base || !getWorkerKey()) {
@@ -618,7 +742,7 @@ export async function fetchBankCashflow(bankObj = null, targetUid = "") {
   try {
     const r = await fetch(`${base}/bank/cashflow`, {
       method: "GET",
-      headers: workerHeaders({ "X-Bank-Account": acc.uid })
+      headers: workerHeaders({ "X-Bank-Account": acc.uid, ...buildRuleHeaders(bankRules) })
     });
     const j = await r.json().catch(() => null);
     if (!r.ok || !j) {
@@ -635,7 +759,7 @@ export async function fetchBankCashflow(bankObj = null, targetUid = "") {
   }
 }
 
-export async function fetchCheckingCashflows(bankObj = null) {
+export async function fetchCheckingCashflows(bankObj = null, bankRules = null) {
   let bank = normalizeBank(bankObj || loadBank());
   const checking = accountsByCategory(bank, "checking").filter((a) => a.uid && !a.expired);
   if (!checking.length) return { ok: false, anyOk: false, bank, msg: "" };
@@ -643,7 +767,7 @@ export async function fetchCheckingCashflows(bankObj = null) {
   let anyOk = false;
   const errs = [];
   for (let i = 0; i < checking.length; i++) {
-    const res = await fetchBankCashflow(bank, checking[i].uid);
+    const res = await fetchBankCashflow(bank, checking[i].uid, bankRules);
     bank = res.bank;
     if (res.ok) anyOk = true;
     else errs.push(`${checking[i].label}: ${res.msg}`);

@@ -129,6 +129,13 @@ export function mergeState(state, rawInc) {
     state.remunHistory = Object.keys(byDate).sort().map((d) => byDate[d]);
   }
 
+  // Reglas de traspasos internos bancarios
+  if ((inc.bankRulesU || 0) > (state.bankRulesU || 0)) {
+    state.bankRules = inc.bankRules;
+    state.bankRulesU = inc.bankRulesU;
+    res.upd++;
+  }
+
   // Instantáneas históricas de valoración
   if (inc.history && inc.history.length) {
     const byDate = {};

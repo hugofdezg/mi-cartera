@@ -1,6 +1,6 @@
 // Service worker: guarda la app en el dispositivo para que abra sin conexión.
 // Si cambias archivos de la app, sube el número de versión para forzar la actualización.
-const CACHE = "mi-cartera-v27";
+const CACHE = "mi-cartera-v28";
 const CORE = [
   "./",
   "./index.html",
