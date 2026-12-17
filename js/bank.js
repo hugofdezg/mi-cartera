@@ -48,7 +48,7 @@ function cleanCashflow(cf) {
   if (!cf || typeof cf !== "object" || !YM_RE.test(String(cf.month || ""))) return null;
   const base = cleanMonthlyTotal(cf);
   if (!base) return null;
-  const recent = (Array.isArray(cf.recent) ? cf.recent : []).slice(0, 5).map((r) => {
+  const recent = (Array.isArray(cf.recent) ? cf.recent : []).slice(0, 120).map((r) => {
     if (!r || typeof r !== "object") return null;
     const amt = Number(r.amount);
     if (!isFinite(amt)) return null;
@@ -608,7 +608,7 @@ export function applyBankCashflowResponse(bankObj, uid, payload, now = new Date(
   if (payload.current && YM_RE.test(String(payload.current.month || ""))) {
     acc.cashflow = cleanCashflow({
       ...payload.current,
-      recent: Array.isArray(payload.recent) ? payload.recent.slice(0, 5) : [],
+      recent: Array.isArray(payload.recent) ? payload.recent.slice(0, 120) : [],
       updatedAt: payload.fetchedAt || Date.now()
     });
   }

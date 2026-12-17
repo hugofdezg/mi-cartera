@@ -702,13 +702,28 @@ export function viewBanco(state, c, ctx) {
       "</div>";
 
     recentAll.sort((a, b) => (a.date < b.date ? 1 : a.date > b.date ? -1 : 0));
-    const top5 = recentAll.slice(0, 5);
-    let recHtml = "";
-    if (!top5.length) {
-      recHtml = `<div class="empty" style="padding:8px 0">Aún no hay movimientos registrados en ${esc(curMonthName)}.</div>`;
+    const mvMode = ctx.bankMovFilter || "top5";
+    const visible = mvMode === "in"
+      ? recentAll.filter((m) => m.amount >= 0)
+      : mvMode === "out"
+        ? recentAll.filter((m) => m.amount < 0)
+        : mvMode === "all"
+          ? recentAll
+          : recentAll.slice(0, 5);
+
+    const pills = '<div class="pills full" style="margin-top:0;margin-bottom:10px" role="tablist" aria-label="Filtrar movimientos del mes">' +
+      `<button type="button" data-bankview="top5" class="${mvMode === "top5" ? "on" : ""}">Últimos 5</button>` +
+      `<button type="button" data-bankview="in" class="${mvMode === "in" ? "on" : ""}">Ingresos</button>` +
+      `<button type="button" data-bankview="out" class="${mvMode === "out" ? "on" : ""}">Gastos</button>` +
+      `<button type="button" data-bankview="all" class="${mvMode === "all" ? "on" : ""}">Todo (${recentAll.length})</button>` +
+      "</div>";
+
+    let recHtml = pills;
+    if (!visible.length) {
+      recHtml += `<div class="empty" style="padding:8px 0">No hay movimientos en esta vista para ${esc(curMonthName)}.</div>`;
     } else {
-      recHtml = '<div class="list" style="border-top:0">';
-      top5.forEach((m) => {
+      recHtml += '<div class="list" style="border-top:0">';
+      visible.forEach((m) => {
         const isIn = m.amount >= 0;
         const kind = m.kind || (m.isInternal ? "internal" : "normal");
         const badge = kind === "internal"
@@ -736,8 +751,8 @@ export function viewBanco(state, c, ctx) {
       });
       recHtml += "</div>";
     }
-    recHtml += '<div class="note"><b>Reembolso</b> resta el Bizum recibido de tus <i>Gastos reales</i> (ideal para cenas compartidas). <b>Traspaso</b> excluye envíos entre tus propias cuentas. Al acabar el mes se guarda solo el total mensual.</div>';
-    h += panelSec(`Últimos 5 movimientos (${curMonthName})`, recHtml);
+    recHtml += '<div class="note"><b>Reembolso</b> resta el Bizum recibido de tus <i>Gastos reales</i> (ideal para cenas compartidas). <b>Traspaso</b> excluye envíos entre tus propias cuentas. Al acabar el mes se borran los movimientos y queda solo el total mensual.</div>';
+    h += panelSec(`Movimientos de ${curMonthName}`, recHtml);
   } else {
     h += panelSec(
       `Ingresos y gastos (${curMonthName})`,

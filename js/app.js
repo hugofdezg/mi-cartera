@@ -41,6 +41,7 @@ const ctx = {
   bankMsg: "",
   bankCountry: "ES",
   bankQuery: "Trade Republic",
+  bankMovFilter: "top5",
   bankAspsps: [],
   bankPendingAccounts: [],
   bankPendingMeta: null
@@ -673,6 +674,13 @@ document.addEventListener("click", (e) => {
     return;
   }
 
+  const bankViewBtn = e.target.closest("[data-bankview]");
+  if (bankViewBtn) {
+    ctx.bankMovFilter = bankViewBtn.dataset.bankview || "top5";
+    render();
+    return;
+  }
+
   const subBtn = e.target.closest("[data-subtab]");
   if (subBtn) {
     ctx.invTab = subBtn.dataset.subtab;
@@ -983,6 +991,7 @@ appEl.addEventListener("pointerleave", handleChartPointer, true);
 
 syncRemunSnapshot();
 render();
+window.__MC_BOOTED = true;
 initBankAndAutoRefresh();
 
 if ("serviceWorker" in navigator) {

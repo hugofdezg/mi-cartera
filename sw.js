@@ -1,6 +1,6 @@
 // Service worker: guarda la app en el dispositivo para que abra sin conexión.
 // Si cambias archivos de la app, sube el número de versión para forzar la actualización.
-const CACHE = "mi-cartera-v28";
+const CACHE = "mi-cartera-v30";
 const CORE = [
   "./",
   "./index.html",
@@ -64,7 +64,8 @@ self.addEventListener("fetch", (e) => {
     e.respondWith((async () => {
       const c = await caches.open(CACHE);
       try {
-        const r = await fetch(e.request, { cache: "no-cache" });
+        // Usar URL + cache:"reload" evita que Safari sirva módulos .js desfasados de la caché HTTP
+        const r = await fetch(e.request.url, { cache: "reload" });
         if (r && r.ok && !reqUrl.search) c.put(e.request, r.clone());
         return r;
       } catch (err) {

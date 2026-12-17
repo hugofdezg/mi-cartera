@@ -730,7 +730,8 @@ async function handleBankCashflow(request, env, corsH) {
   });
 
   curMovements.sort((a, b) => (a.date < b.date ? 1 : a.date > b.date ? -1 : a.order - b.order));
-  const recent = curMovements.slice(0, 5).map(({ id, date, amount, currency, counterparty, kind, isInternal }) => ({
+  // Devolver movimientos saneados del mes actual (tope 120); del mes anterior solo totales
+  const recent = curMovements.slice(0, 120).map(({ id, date, amount, currency, counterparty, kind, isInternal }) => ({
     id, date, amount, currency, counterparty, kind, isInternal
   }));
 

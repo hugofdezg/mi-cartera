@@ -465,8 +465,8 @@ test("computeRemun contabiliza fecha de inicio y retiradas de saldo día a día"
   assertNear(r.fullMonthGross, expFullGross, 1e-9, "mes completo = devengado real + 9 días restantes a 1100 €");
 });
 
-// 24. Flujo de caja bancario: tope 5 movimientos y archivado solo de totales al cambiar de mes
-test("bank.js guarda máx 5 movimientos del mes y al acabar el mes archiva solo el total", () => {
+// 24. Flujo de caja bancario: conserva movimientos del mes en curso y al acabar el mes archiva solo el total
+test("bank.js guarda movimientos del mes actual y al acabar el mes archiva solo el total", () => {
   let b = normalizeBank({ accounts: [{ uid: "u-im", label: "imagin", aspspName: "imagin", balance: 156.26 }] });
   const dec15 = new Date(2026, 11, 15);
   const recent7 = [1, 2, 3, 4, 5, 6, 7].map((i) => ({ date: `2026-12-0${i}`, amount: -10 * i, currency: "EUR", counterparty: `Comercio ${i}` }));
@@ -478,7 +478,7 @@ test("bank.js guarda máx 5 movimientos del mes y al acabar el mes archiva solo 
   }, dec15);
 
   const acc = b.accounts[0];
-  assert(acc.cashflow.recent.length === 5, "recorta estrictamente a 5 movimientos");
+  assert(acc.cashflow.recent.length === 7, "conserva los movimientos del mes actual para filtrar por ingresos/gastos");
   assert(acc.monthlyTotals["2026-11"].net === 500, "guarda total del mes cerrado anterior");
 
   // Al cambiar a enero 2027, los movimientos de diciembre se borran y solo queda el total de 2026-12
