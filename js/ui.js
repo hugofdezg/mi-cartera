@@ -634,20 +634,66 @@ export function viewBanco(state, c, ctx) {
       '<button class="btn ghost wide" data-tab="mas">Ir a Más → Cuentas bancarias</button>';
   }
 
-  const share = netWorth > 0 && bankBal !== null ? pctPlain.format(Math.max(0, bankBal) / netWorth) : "0,0 %";
-  h += `<div class="panel hero" style="margin-top:0">` +
-    `<div class="lbl">Saldo disponible en banco</div>` +
-    `<div class="big">${bankBal !== null ? eur.format(bankBal) : "—"}</div>` +
-    `<div class="sub">${accs.length} ${accs.length === 1 ? "cuenta conectada" : "cuentas conectadas"} · ${share} de tu patrimonio total (${eur.format(netWorth)})</div>` +
-    `</div>`;
+  // Selector por cuenta (Todas / imagin / Revolut...) cuando hay más de una cuenta corriente
+  const selectedAcc = ctx.bankAccUid ? accs.find((a) => a.uid === ctx.bankAccUid) || null : null;
+  const scopedAccs = selectedAcc ? [selectedAcc] : accs;
+  const isAll = !selectedAcc;
+
+  if (accs.length > 1) {
+    h += '<div class="subnav" role="tablist" aria-label="Cuentas bancarias" style="margin-top:0;margin-bottom:10px">' +
+      `<button type="button" data-bankacc="" class="${isAll ? "on" : ""}">Todas (${accs.length})</button>` +
+      accs.map((a) => `<button type="button" data-bankacc="${esc(a.uid || "")}" class="${selectedAcc && selectedAcc.uid === a.uid ? "on" : ""}">${esc(a.label)}</button>`).join("") +
+      "</div>";
+  }
+
+  const now = new Date();
+  const curYm = `${now.getFullYear()}-${pad2(now.getMonth() + 1)}`;
+  const curMonthName = now.toLocaleDateString("es-ES", { month: "long" });
+
+  // Hero principal (total o de la cuenta seleccionada)
+  if (selectedAcc) {
+    const accBal = typeof selectedAcc.balance === "number" && isFinite(selectedAcc.balance) ? selectedAcc.balance : null;
+    const bankShare = bankBal > 0 && accBal !== null ? pctPlain.format(Math.max(0, accBal) / bankBal) : "0,0 %";
+    const nwShare = netWorth > 0 && accBal !== null ? pctPlain.format(Math.max(0, accBal) / netWorth) : "0,0 %";
+    const subParts = [`${bankShare} de tu banco`, `${nwShare} de tu patrimonio`];
+    if (selectedAcc.updatedAt) subParts.push(`act. ${fmtShortTs(selectedAcc.updatedAt)}`);
+    h += `<div class="panel hero" style="margin-top:0">` +
+      `<div class="lbl">Saldo disponible en ${esc(selectedAcc.label)}</div>` +
+      `<div class="big">${accBal !== null ? eur.format(accBal) : "—"}</div>` +
+      `<div class="sub">${subParts.join(" · ")}</div>` +
+      `</div>`;
+  } else {
+    const share = netWorth > 0 && bankBal !== null ? pctPlain.format(Math.max(0, bankBal) / netWorth) : "0,0 %";
+    h += `<div class="panel hero" style="margin-top:0">` +
+      `<div class="lbl">Saldo disponible en banco</div>` +
+      `<div class="big">${bankBal !== null ? eur.format(bankBal) : "—"}</div>` +
+      `<div class="sub">${accs.length} ${accs.length === 1 ? "cuenta conectada" : "cuentas conectadas"} · ${share} de tu patrimonio total (${eur.format(netWorth)})</div>` +
+      `</div>`;
+  }
 
   h += `<button class="btn wide" data-act="bank-refresh-full"${ctx.bankBusy ? " disabled" : ""}>${ctx.bankBusy ? "Actualizando banco…" : "Actualizar saldo e ingresos/gastos"}</button>`;
   if (ctx.bankMsg) h += `<div class="note" style="font-size:13px;color:var(--ink)">${esc(ctx.bankMsg)}</div>`;
 
-  // Agregar flujo de caja del mes actual y totales históricos de las cuentas corrientes
-  const now = new Date();
-  const curYm = `${now.getFullYear()}-${pad2(now.getMonth() + 1)}`;
-  const curMonthName = now.toLocaleDateString("es-ES", { month: "long" });
+  // En vista "Todas" con >1 cuenta, mostrar tarjetas clicables de desglose rápido por banco
+  if (isAll && accs.length > 1) {
+    h += '<div class="pillars">';
+    accs.forEach((a) => {
+      const hasBal = typeof a.balance === "number" && isFinite(a.balance);
+      const cf = a.cashflow && a.cashflow.month === curYm ? a.cashflow : null;
+      const shareAcc = bankBal > 0 && hasBal ? pctPlain.format(Math.max(0, a.balance) / bankBal) : "";
+      const leftSub = cf
+        ? `ingr. +${eur.format(cf.income || 0)} · gast. −${eur.format(cf.expenses || 0)}`
+        : (a.updatedAt ? `actualizado ${fmtShortTs(a.updatedAt)}` : "Pulsa para ver el detalle");
+      const rightSub = shareAcc ? `${shareAcc} del banco →` : "Ver detalle →";
+      h += `<button type="button" class="pillar p-bank" data-bankacc="${esc(a.uid || "")}">` +
+        `<span class="pl-l"><b>${esc(a.label)}</b><small>${esc(leftSub)}</small></span>` +
+        `<span class="pl-r"><b>${hasBal ? eur.format(a.balance) : "—"}</b><small>${esc(rightSub)}</small></span>` +
+        `</button>`;
+    });
+    h += "</div>";
+  }
+
+  // Agregar flujo de caja del mes actual y totales históricos del ámbito elegido (todas o cuenta concreta)
   let curIncome = 0;
   let curExpenses = 0;
   let curRefunds = 0;
@@ -659,7 +705,7 @@ export function viewBanco(state, c, ctx) {
   const recentAll = [];
   const histByMonth = {};
 
-  accs.forEach((a) => {
+  scopedAccs.forEach((a) => {
     if (a.cashflow && a.cashflow.month === curYm) {
       hasCashflow = true;
       curIncome += a.cashflow.income || 0;
@@ -669,7 +715,7 @@ export function viewBanco(state, c, ctx) {
       curInternalIn += a.cashflow.internalIn || 0;
       curCount += a.cashflow.count || 0;
       if ((a.cashflow.updatedAt || 0) > curUpdatedAt) curUpdatedAt = a.cashflow.updatedAt;
-      (a.cashflow.recent || []).forEach((m) => recentAll.push({ ...m, uid: a.uid }));
+      (a.cashflow.recent || []).forEach((m) => recentAll.push({ ...m, uid: a.uid, accLabel: a.label }));
     }
     if (a.monthlyTotals && typeof a.monthlyTotals === "object") {
       Object.keys(a.monthlyTotals).forEach((ym) => {
@@ -732,6 +778,7 @@ export function viewBanco(state, c, ctx) {
       `<button type="button" data-banklimit="all" class="${lim === "all" ? "on" : ""}">Todo el mes</button>` +
       "</div>";
 
+    const showAccTag = isAll && accs.length > 1;
     let recHtml = dirPills + limPills;
     if (!visible.length) {
       recHtml += `<div class="empty" style="padding:8px 0">No hay movimientos en esta vista para ${esc(curMonthName)}.</div>`;
@@ -758,19 +805,24 @@ export function viewBanco(state, c, ctx) {
           const txt = kind === "internal" ? "Contar gasto" : "Es traspaso";
           actions = `<div style="margin-top:3px"><button class="linkbtn" style="font-size:11px" data-act="bank-set-kind" data-kind="${nextK}" data-uid="${esc(m.uid || "")}" data-txid="${esc(m.id || "")}">${txt}</button></div>`;
         }
+        const metaParts = [fmtDate(m.date)];
+        if (showAccTag && m.accLabel) metaParts.push(esc(m.accLabel));
+        if (kind === "refund") metaParts.push("resta de gastos");
         recHtml += `<div class="item" style="cursor:default">` +
-          `<div class="l"><div class="t">${badge}${esc(m.counterparty)}</div><div class="d">${fmtDate(m.date)}${kind === "refund" ? " · resta de gastos" : ""}</div></div>` +
+          `<div class="l"><div class="t">${badge}${esc(m.counterparty)}</div><div class="d">${metaParts.join(" · ")}</div></div>` +
           `<div class="r"><b class="${amtCls}">${isIn ? "+" : "−"}${eur.format(Math.abs(m.amount))}</b>${actions}</div>` +
           `</div>`;
       });
       recHtml += "</div>";
     }
     recHtml += '<div class="note"><b>Reembolso</b> resta el Bizum recibido de tus <i>Gastos reales</i> (ideal para cenas compartidas). <b>Traspaso</b> excluye envíos entre tus propias cuentas. Al acabar el mes se borran los movimientos y queda solo el total mensual.</div>';
-    h += panelSec(`Movimientos de ${curMonthName}`, recHtml);
+    const movTitle = selectedAcc ? `Movimientos de ${curMonthName} · ${selectedAcc.label}` : `Movimientos de ${curMonthName}`;
+    h += panelSec(movTitle, recHtml);
   } else {
+    const emptyTitle = selectedAcc ? `Ingresos y gastos (${curMonthName}) · ${selectedAcc.label}` : `Ingresos y gastos (${curMonthName})`;
     h += panelSec(
-      `Ingresos y gastos (${curMonthName})`,
-      '<p class="note" style="margin:0;font-size:13px">Pulsa <b>Actualizar saldo e ingresos/gastos</b> para cargar el resumen del mes y los 5 últimos movimientos de tu cuenta.</p>'
+      emptyTitle,
+      '<p class="note" style="margin:0;font-size:13px">Pulsa <b>Actualizar saldo e ingresos/gastos</b> para cargar el resumen del mes y los movimientos de esta cuenta.</p>'
     );
   }
 
@@ -778,8 +830,8 @@ export function viewBanco(state, c, ctx) {
   const kwText = ((state.bankRules && state.bankRules.keywords) || []).join(", ");
   const refKwText = ((state.bankRules && state.bankRules.refundKeywords) || []).join(", ");
   h += '<details class="acc-box"><summary>Reglas automáticas (traspasos y reembolsos)</summary>' +
-    '<p class="note" style="margin-top:8px"><b>Traspasos internos:</b> movimientos entre tus cuentas (ej. Trade Republic, IBKR o tu nombre) que se excluyen de gastos e ingresos.</p>' +
-    `<label class="f">Palabras clave de traspasos (separadas por comas)<input id="bank-rules-kw" autocomplete="off" value="${esc(kwText)}" placeholder="Trade Republic, Interactive Brokers, IBKR, tu nombre…"></label>` +
+    '<p class="note" style="margin-top:8px"><b>Traspasos internos:</b> movimientos entre tus cuentas (ej. Trade Republic, Revolut, imagin, IBKR o tu nombre) que se excluyen de gastos e ingresos.</p>' +
+    `<label class="f">Palabras clave de traspasos (separadas por comas)<input id="bank-rules-kw" autocomplete="off" value="${esc(kwText)}" placeholder="Trade Republic, Revolut, imagin, IBKR…"></label>` +
     '<p class="note" style="margin-top:10px"><b>Reembolsos (solo entradas +):</b> Bizums o devoluciones recibidas que restan de <i>Gastos reales</i>. Los Bizums que tú envías siguen contando como gasto.</p>' +
     `<label class="f">Palabras clave de reembolsos (separadas por comas)<input id="bank-rules-ref" autocomplete="off" value="${esc(refKwText)}" placeholder="Bizum, Devolucion, Reembolso"></label>` +
     `<button class="btn ghost wide" data-act="bank-rules-save"${ctx.bankBusy ? " disabled" : ""}>Guardar reglas y recalcular mes</button></details>`;
@@ -796,12 +848,13 @@ export function viewBanco(state, c, ctx) {
         `ingr. +${eur.format(m.income)} · gast. −${eur.format(m.expenses)}${tr}`
       );
     }).join("");
-    h += `<details class="acc-box"><summary>Histórico mensual · solo totales (${closedMonths.length})</summary><div class="ledger">${mRows}</div></details>`;
+    const histTitle = selectedAcc ? `Histórico mensual · ${selectedAcc.label} (${closedMonths.length})` : `Histórico mensual · solo totales (${closedMonths.length})`;
+    h += `<details class="acc-box"><summary>${esc(histTitle)}</summary><div class="ledger">${mRows}</div></details>`;
   }
 
   let rows = "";
   const warns = [];
-  accs.forEach((a) => {
+  scopedAccs.forEach((a) => {
     const hasBal = typeof a.balance === "number" && isFinite(a.balance);
     const days = bankConsentDaysLeft(a);
     const subParts = [];
@@ -814,7 +867,11 @@ export function viewBanco(state, c, ctx) {
     if (a.expired || (days !== null && days <= 14)) warns.push({ a, days });
   });
 
-  h += panelSec("Cuentas corrientes conectadas", `<div class="ledger">${rows}</div><div class="note">Solo lectura vía PSD2. Nunca se almacenan IBANs ni números de tarjeta.</div>`);
+  const connTitle = selectedAcc ? `Cuenta conectada · ${selectedAcc.label}` : "Cuentas corrientes conectadas";
+  const backAll = selectedAcc && accs.length > 1
+    ? '<div style="margin-top:8px"><button type="button" class="linkbtn" data-bankacc="">← Ver todas las cuentas juntas</button></div>'
+    : "";
+  h += panelSec(connTitle, `<div class="ledger">${rows}</div>${backAll}<div class="note">Solo lectura vía PSD2. Nunca se almacenan IBANs ni números de tarjeta.</div>`);
 
   warns.forEach(({ a, days }) => {
     h += `<div class="warn-box">${esc(a.label)}: ${a.expired ? "el permiso PSD2 ha caducado." : `caduca en ${Math.max(0, days)} días.`} ` +

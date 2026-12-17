@@ -12,7 +12,7 @@ import {
   setWorkerKey, setWorkerUrl, syncIbkrFlex, testWorkerConnection
 } from "./ibkr.js";
 import {
-  bankBalanceByCategory, fetchAllBankBalances, fetchBankBalance, fetchCheckingCashflows,
+  bankBalanceByCategory, fetchAllBanksAndCashflows, fetchBankBalance, fetchCheckingCashflows,
   fetchSpanishBanks, handleBankCallbackIfPresent, hasBankAccounts, loadBank,
   needsAutoBankRefresh, needsAutoCashflowRefresh, removeBankAccount,
   setBankAccountCategory, setMovementKind, startBankAuth, syncSecretBankAccounts,
@@ -41,6 +41,7 @@ const ctx = {
   bankMsg: "",
   bankCountry: "ES",
   bankQuery: "Trade Republic",
+  bankAccUid: "",
   bankMovDir: "all",
   bankMovLimit: "5",
   bankAspsps: [],
@@ -576,21 +577,15 @@ async function runBankRefresh(silent = false, includeCashflow = false) {
   if (ctx.bankBusy) return;
   ctx.bankBusy = true;
   if (!silent) { ctx.bankMsg = ""; render(); }
-  const res = await fetchAllBankBalances(ctx.bank);
+  const res = await fetchAllBanksAndCashflows(ctx.bank, state.bankRules, includeCashflow);
   ctx.bank = res.bank;
   syncRemunSnapshot();
-  let cfErr = "";
-  if (includeCashflow) {
-    const cf = await fetchCheckingCashflows(ctx.bank, state.bankRules);
-    ctx.bank = cf.bank;
-    if (!cf.ok && cf.msg) cfErr = cf.msg;
-  }
   ctx.bankBusy = false;
-  const fullMsg = [res.msg, cfErr].filter(Boolean).join(" ");
+  const fullMsg = [res.msg, res.cfErr].filter(Boolean).join(" ");
   if (!silent) {
-    ctx.bankMsg = (res.ok && !cfErr) ? "" : fullMsg;
+    ctx.bankMsg = (res.ok && !res.cfErr) ? "" : fullMsg;
     render();
-    showToast(fullMsg || "Banco actualizado.", !res.ok || Boolean(cfErr));
+    showToast(fullMsg || "Banco actualizado.", !res.ok || Boolean(res.cfErr));
   } else if (res.anyOk || res.expired || includeCashflow) {
     render();
   }
@@ -671,6 +666,14 @@ document.addEventListener("click", (e) => {
   const allocBtn = e.target.closest("[data-alloc]");
   if (allocBtn) {
     ctx.allocMode = allocBtn.dataset.alloc;
+    render();
+    return;
+  }
+
+  const bankAccBtn = e.target.closest("[data-bankacc]");
+  if (bankAccBtn) {
+    ctx.bankAccUid = bankAccBtn.dataset.bankacc || "";
+    window.scrollTo(0, 0);
     render();
     return;
   }

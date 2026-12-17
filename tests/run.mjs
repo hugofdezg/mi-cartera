@@ -13,6 +13,7 @@ import {
   upsertBankAccount, validateCallbackState
 } from "../js/bank.js";
 import { csvDiv, csvOps, csvTrf } from "../js/export.js";
+import { viewBanco } from "../js/ui.js";
 
 let passed = 0;
 let failed = 0;
@@ -543,6 +544,54 @@ test("setMovementKind con refund descuenta Bizums recibidos de gastos reales", (
   const r2 = setMovementKind(r1.bank, s, "u-im", "tx-biz1", "normal");
   assertNear(r2.bank.accounts[0].cashflow.expenses, 120, 1e-6, "gastos vuelven a 120 €");
   assertNear(r2.bank.accounts[0].cashflow.income, 2090, 1e-6, "ingresos vuelven a 2090 €");
+});
+
+// 27. Desglose por cuenta en Banco (Todas vs imagin vs Revolut)
+test("viewBanco muestra desglose separado por cuenta corriente (Todas, imagin, Revolut)", () => {
+  const s = blank();
+  const c = compute(s);
+  const now = new Date();
+  const ym = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, "0")}`;
+  const d1 = `${ym}-15`;
+  const d2 = `${ym}-14`;
+  let b = normalizeBank({
+    accounts: [
+      { uid: "u-im", label: "imagin", aspspName: "imagin", balance: 150 },
+      { uid: "u-rev", label: "Revolut", aspspName: "Revolut", balance: 300 }
+    ]
+  });
+  b = applyBankCashflowResponse(b, "u-im", {
+    current: { month: ym, income: 1000, expenses: 200, net: 800, internalOut: 0, internalIn: 0, count: 2, internalCount: 0 },
+    recent: [
+      { id: "im-1", date: d1, amount: 1000, currency: "EUR", counterparty: "Nomina imagin", kind: "normal" },
+      { id: "im-2", date: d2, amount: -200, currency: "EUR", counterparty: "Compra imagin", kind: "normal" }
+    ],
+    fetchedAt: now.getTime()
+  }, now);
+  b = applyBankCashflowResponse(b, "u-rev", {
+    current: { month: ym, income: 50, expenses: 35, net: 15, internalOut: 0, internalIn: 0, count: 2, internalCount: 0 },
+    recent: [
+      { id: "rv-1", date: d1, amount: 50, currency: "EUR", counterparty: "Ingreso Revolut", kind: "normal" },
+      { id: "rv-2", date: d2, amount: -35, currency: "EUR", counterparty: "Cafe Revolut", kind: "normal" }
+    ],
+    fetchedAt: now.getTime()
+  }, now);
+
+  const baseCtx = { bank: b, bankBusy: false, bankMsg: "", bankAccUid: "", bankMovDir: "all", bankMovLimit: "all" };
+  const htmlAll = viewBanco(s, c, baseCtx);
+  assert(htmlAll.includes("Todas (2)"), "muestra subpestaña Todas (2)");
+  assert(htmlAll.includes("Nomina imagin") && htmlAll.includes("Cafe Revolut"), "vista Todas incluye movimientos de ambas cuentas");
+  assert(htmlAll.includes("Todos (4)"), "vista Todas suma 4 movimientos");
+
+  const htmlIm = viewBanco(s, c, { ...baseCtx, bankAccUid: "u-im" });
+  assert(htmlIm.includes("Saldo disponible en imagin"), "hero dedicado de imagin");
+  assert(htmlIm.includes("Nomina imagin") && !htmlIm.includes("Cafe Revolut"), "vista imagin aísla sus movimientos");
+  assert(htmlIm.includes("Todos (2)"), "vista imagin muestra solo 2 movimientos");
+
+  const htmlRev = viewBanco(s, c, { ...baseCtx, bankAccUid: "u-rev" });
+  assert(htmlRev.includes("Saldo disponible en Revolut"), "hero dedicado de Revolut");
+  assert(htmlRev.includes("Cafe Revolut") && !htmlRev.includes("Nomina imagin"), "vista Revolut aísla sus movimientos");
+  assert(htmlRev.includes("Todos (2)"), "vista Revolut muestra solo 2 movimientos");
 });
 
 out(`\nResultado: ${passed} pasados, ${failed} fallidos.`);

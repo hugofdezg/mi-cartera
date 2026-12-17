@@ -3,7 +3,7 @@
 import { DATE_RE, clampNum } from "./format.js";
 
 export const LS_KEY = "mi-cartera.v1";
-export const APP_VERSION = "31";
+export const APP_VERSION = "32";
 export const DEFAULT_TRANSFER_KEYWORDS = ["Trade Republic", "Interactive Brokers", "IBKR", "Traspaso"];
 export const DEFAULT_REFUND_KEYWORDS = ["Bizum", "Devolucion", "Reembolso"];
 

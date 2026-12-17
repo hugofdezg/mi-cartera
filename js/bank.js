@@ -531,6 +531,24 @@ export async function handleBankCallbackIfPresent() {
   }
 }
 
+async function requestBalanceRaw(base, acc) {
+  const extra = {};
+  if (acc.uid) extra["X-Bank-Account"] = acc.uid;
+  try {
+    const r = await fetch(`${base}/bank/balance`, {
+      method: "GET",
+      headers: workerHeaders(extra)
+    });
+    const j = await r.json().catch(() => null);
+    if (!r.ok || !j) {
+      return { ok: false, expired: Boolean(j && j.expired), msg: (j && j.error) || `Error HTTP ${r.status}` };
+    }
+    return { ok: true, data: j };
+  } catch (e) {
+    return { ok: false, msg: `No se pudo consultar el saldo de ${acc.label}.` };
+  }
+}
+
 export async function fetchBankBalance(bankObj = null, targetUid = "") {
   const bank = normalizeBank(bankObj || loadBank());
   const base = getWorkerUrl();
@@ -544,55 +562,64 @@ export async function fetchBankBalance(bankObj = null, targetUid = "") {
     return { ok: false, bank, msg: "No hay ninguna cuenta bancaria vinculada todavía." };
   }
 
-  const extra = {};
-  if (acc.uid) extra["X-Bank-Account"] = acc.uid;
-
-  try {
-    const r = await fetch(`${base}/bank/balance`, {
-      method: "GET",
-      headers: workerHeaders(extra)
-    });
-    const j = await r.json().catch(() => null);
-    if (!r.ok || !j) {
-      if (j && j.expired) {
-        acc.expired = true;
-        saveBank(bank);
-      }
-      return { ok: false, bank, expired: Boolean(j && j.expired), msg: (j && j.error) || `Error HTTP ${r.status}` };
+  const res = await requestBalanceRaw(base, acc);
+  if (!res.ok) {
+    if (res.expired) {
+      acc.expired = true;
+      saveBank(bank);
     }
-
-    if (j.uid && !acc.uid) acc.uid = j.uid;
-    acc.balance = Number(j.balance);
-    acc.currency = j.currency || "EUR";
-    acc.updatedAt = j.fetchedAt || Date.now();
-    acc.expired = false;
-    saveBank(bank);
-    return { ok: true, bank, msg: `Saldo de ${acc.label} actualizado.` };
-  } catch (e) {
-    return { ok: false, bank, msg: `No se pudo consultar el saldo de ${acc.label}.` };
+    return { ok: false, bank, expired: Boolean(res.expired), msg: res.msg };
   }
+  const j = res.data;
+  if (j.uid && !acc.uid) acc.uid = j.uid;
+  acc.balance = Number(j.balance);
+  acc.currency = j.currency || "EUR";
+  acc.updatedAt = j.fetchedAt || Date.now();
+  acc.expired = false;
+  saveBank(bank);
+  return { ok: true, bank, msg: `Saldo de ${acc.label} actualizado.` };
 }
 
 export async function fetchAllBankBalances(bankObj = null) {
-  let bank = normalizeBank(bankObj || loadBank());
+  const bank = normalizeBank(bankObj || loadBank());
   if (!bank.accounts.length) {
     return { ok: false, bank, msg: "No hay cuentas bancarias conectadas." };
   }
+  const base = getWorkerUrl();
+  if (!base || !getWorkerKey()) {
+    return { ok: false, bank, msg: "Configura la URL y la clave personal del Worker." };
+  }
+
+  const settled = await Promise.all(
+    bank.accounts.map((a) => (a.uid || a.fromSecret)
+      ? requestBalanceRaw(base, a).then((res) => ({ acc: a, res }))
+      : Promise.resolve({ acc: a, res: { ok: false, msg: "Cuenta sin identificador." } })
+    )
+  );
+
   const okLabels = [];
   const errs = [];
   let anyExpired = false;
 
-  for (let i = 0; i < bank.accounts.length; i++) {
-    const a = bank.accounts[i];
-    const res = await fetchBankBalance(bank, a.uid);
-    bank = res.bank;
-    if (res.ok) okLabels.push(a.label);
-    else {
-      if (res.expired) anyExpired = true;
-      errs.push(`${a.label}: ${res.msg}`);
+  settled.forEach(({ acc, res }) => {
+    if (res.ok && res.data) {
+      const j = res.data;
+      if (j.uid && !acc.uid) acc.uid = j.uid;
+      acc.balance = Number(j.balance);
+      acc.currency = j.currency || "EUR";
+      acc.updatedAt = j.fetchedAt || Date.now();
+      acc.expired = false;
+      okLabels.push(acc.label);
+    } else {
+      if (res.expired) {
+        acc.expired = true;
+        anyExpired = true;
+      }
+      errs.push(`${acc.label}: ${res.msg}`);
     }
-  }
+  });
 
+  saveBank(bank);
   const msg = errs.length
     ? (okLabels.length ? `Actualizado: ${okLabels.join(", ")}. Error en ${errs.join(" · ")}` : errs.join(" · "))
     : (okLabels.length > 1 ? `Saldos actualizados (${okLabels.join(", ")}).` : "Saldo bancario actualizado.");
@@ -726,6 +753,22 @@ function buildRuleHeaders(bankRules) {
   return h;
 }
 
+async function requestCashflowRaw(base, acc, bankRules) {
+  try {
+    const r = await fetch(`${base}/bank/cashflow`, {
+      method: "GET",
+      headers: workerHeaders({ "X-Bank-Account": acc.uid, ...buildRuleHeaders(bankRules) })
+    });
+    const j = await r.json().catch(() => null);
+    if (!r.ok || !j) {
+      return { ok: false, expired: Boolean(j && j.expired), msg: (j && j.error) || `Error HTTP ${r.status}` };
+    }
+    return { ok: true, data: j };
+  } catch (e) {
+    return { ok: false, msg: `No se pudieron leer los movimientos de ${acc.label}.` };
+  }
+}
+
 export async function fetchBankCashflow(bankObj = null, targetUid = "", bankRules = null) {
   let bank = normalizeBank(bankObj || loadBank());
   const base = getWorkerUrl();
@@ -739,38 +782,121 @@ export async function fetchBankCashflow(bankObj = null, targetUid = "", bankRule
     return { ok: false, bank, msg: "No hay ninguna cuenta corriente vinculada." };
   }
 
-  try {
-    const r = await fetch(`${base}/bank/cashflow`, {
-      method: "GET",
-      headers: workerHeaders({ "X-Bank-Account": acc.uid, ...buildRuleHeaders(bankRules) })
-    });
-    const j = await r.json().catch(() => null);
-    if (!r.ok || !j) {
-      if (j && j.expired) {
-        acc.expired = true;
-        saveBank(bank);
-      }
-      return { ok: false, bank, expired: Boolean(j && j.expired), msg: (j && j.error) || `Error HTTP ${r.status}` };
+  const res = await requestCashflowRaw(base, acc, bankRules);
+  if (!res.ok) {
+    if (res.expired) {
+      acc.expired = true;
+      saveBank(bank);
     }
-    bank = applyBankCashflowResponse(bank, acc.uid, j);
-    return { ok: true, bank, msg: `Ingresos y gastos de ${acc.label} actualizados.` };
-  } catch (e) {
-    return { ok: false, bank, msg: `No se pudieron leer los movimientos de ${acc.label}.` };
+    return { ok: false, bank, expired: Boolean(res.expired), msg: res.msg };
   }
+  bank = applyBankCashflowResponse(bank, acc.uid, res.data);
+  return { ok: true, bank, msg: `Ingresos y gastos de ${acc.label} actualizados.` };
 }
 
 export async function fetchCheckingCashflows(bankObj = null, bankRules = null) {
   let bank = normalizeBank(bankObj || loadBank());
+  const base = getWorkerUrl();
   const checking = accountsByCategory(bank, "checking").filter((a) => a.uid && !a.expired);
   if (!checking.length) return { ok: false, anyOk: false, bank, msg: "" };
+  if (!base || !getWorkerKey()) {
+    return { ok: false, anyOk: false, bank, msg: "Configura la URL y la clave personal del Worker." };
+  }
+
+  const settled = await Promise.all(
+    checking.map((a) => requestCashflowRaw(base, a, bankRules).then((res) => ({ acc: a, res })))
+  );
 
   let anyOk = false;
   const errs = [];
-  for (let i = 0; i < checking.length; i++) {
-    const res = await fetchBankCashflow(bank, checking[i].uid, bankRules);
-    bank = res.bank;
-    if (res.ok) anyOk = true;
-    else errs.push(`${checking[i].label}: ${res.msg}`);
-  }
+  settled.forEach(({ acc, res }) => {
+    if (res.ok && res.data) {
+      bank = applyBankCashflowResponse(bank, acc.uid, res.data);
+      anyOk = true;
+    } else {
+      if (res.expired) {
+        const ref = bank.accounts.find((x) => x.uid === acc.uid);
+        if (ref) ref.expired = true;
+      }
+      errs.push(`${acc.label}: ${res.msg}`);
+    }
+  });
+  saveBank(bank);
   return { ok: anyOk && !errs.length, anyOk, bank, msg: errs.join(" · ") };
+}
+
+export async function fetchAllBanksAndCashflows(bankObj = null, bankRules = null, includeCashflow = true) {
+  let bank = normalizeBank(bankObj || loadBank());
+  if (!bank.accounts.length) {
+    return { ok: false, anyOk: false, expired: false, bank, msg: "No hay cuentas bancarias conectadas.", cfErr: "" };
+  }
+  const base = getWorkerUrl();
+  if (!base || !getWorkerKey()) {
+    return { ok: false, anyOk: false, expired: false, bank, msg: "Configura la URL y la clave personal del Worker.", cfErr: "" };
+  }
+
+  const checking = includeCashflow
+    ? accountsByCategory(bank, "checking").filter((a) => a.uid && !a.expired)
+    : [];
+
+  const [balSettled, cfSettled] = await Promise.all([
+    Promise.all(
+      bank.accounts.map((a) => (a.uid || a.fromSecret)
+        ? requestBalanceRaw(base, a).then((res) => ({ acc: a, res }))
+        : Promise.resolve({ acc: a, res: { ok: false, msg: "Cuenta sin identificador." } })
+      )
+    ),
+    Promise.all(
+      checking.map((a) => requestCashflowRaw(base, a, bankRules).then((res) => ({ acc: a, res })))
+    )
+  ]);
+
+  const okLabels = [];
+  const errs = [];
+  let anyExpired = false;
+
+  balSettled.forEach(({ acc, res }) => {
+    if (res.ok && res.data) {
+      const j = res.data;
+      if (j.uid && !acc.uid) acc.uid = j.uid;
+      acc.balance = Number(j.balance);
+      acc.currency = j.currency || "EUR";
+      acc.updatedAt = j.fetchedAt || Date.now();
+      acc.expired = false;
+      okLabels.push(acc.label);
+    } else {
+      if (res.expired) {
+        acc.expired = true;
+        anyExpired = true;
+      }
+      errs.push(`${acc.label}: ${res.msg}`);
+    }
+  });
+
+  const cfErrs = [];
+  cfSettled.forEach(({ acc, res }) => {
+    if (res.ok && res.data) {
+      bank = applyBankCashflowResponse(bank, acc.uid, res.data);
+    } else {
+      if (res.expired) {
+        const ref = bank.accounts.find((x) => x.uid === acc.uid);
+        if (ref) ref.expired = true;
+        anyExpired = true;
+      }
+      cfErrs.push(`${acc.label}: ${res.msg}`);
+    }
+  });
+
+  saveBank(bank);
+  const msg = errs.length
+    ? (okLabels.length ? `Actualizado: ${okLabels.join(", ")}. Error en ${errs.join(" · ")}` : errs.join(" · "))
+    : (okLabels.length > 1 ? `Saldos actualizados (${okLabels.join(", ")}).` : "Saldo bancario actualizado.");
+  return {
+    ok: okLabels.length > 0 && !errs.length,
+    anyOk: okLabels.length > 0,
+    expired: anyExpired,
+    bank,
+    msg,
+    cfErr: cfErrs.join(" · ")
+  };
 }
